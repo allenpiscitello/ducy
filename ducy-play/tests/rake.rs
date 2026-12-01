@@ -20,7 +20,7 @@ fn rake(percent: u32, cap: u64, no_flop: bool) -> Rake {
         percent,
         cap,
         no_flop,
-        time: 0,
+        ..Rake::default()
     }
 }
 
@@ -138,6 +138,67 @@ fn whole_chips_rounded_down_and_capped() {
 }
 
 #[test]
+fn a_short_handed_hand_pays_a_lower_cap() {
+    // Of the players dealt in: 2 pay a quarter of the cap, 3 a half, 4
+    // three quarters, 5 or more all of it.
+    let r = Rake {
+        percent: 500,
+        cap: 400,
+        by_players: true,
+        ..Rake::default()
+    };
+    let caps: Vec<u64> = [2, 3, 4, 5, 6, 9].iter().map(|&n| r.cap_for(n)).collect();
+    assert_eq!(caps, vec![100, 200, 300, 400, 400, 400]);
+    // Off, or with no cap: the cap as it is.
+    assert_eq!(
+        Rake {
+            by_players: false,
+            ..r
+        }
+        .cap_for(2),
+        400
+    );
+    assert_eq!(Rake { cap: 0, ..r }.cap_for(2), 0);
+
+    // $1/$2 in hundredths, $1 chips, a $4 cap: everyone puts $40 in, so 5%
+    // is well over the cap at any size.
+    let rules = TableRules::no_limit_holdem(100, 200)
+        .with_chip(100)
+        .with_rake(r);
+    for (players, house) in [(2, 100), (3, 200), (4, 300), (5, 400), (6, 400)] {
+        let start = vec![10_000; players];
+        let holes: Vec<String> = ["As Ah", "Kd Kh", "Qc Qd", "Js Jh", "Td Tc", "8s 8h"][..players]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let holes: Vec<&str> = holes.iter().map(String::as_str).collect();
+        let mut hand = Hand::new(rules, &start, 0, deal(&holes, BOARD)).unwrap();
+        // The first to act raises to $40; everyone calls, then checks down.
+        hand.act(Action::Raise(4000)).unwrap();
+        check_down(&mut hand);
+        let r = hand.result().unwrap().clone();
+        assert_eq!(r.house(), house, "{players} players");
+        adds_up(&r, &start, hand.events());
+    }
+    // A cap whose quarter is under a chip still takes a chip.
+    let tiny = Rake { cap: 150, ..r };
+    let rules = TableRules::no_limit_holdem(100, 200)
+        .with_chip(100)
+        .with_rake(tiny);
+    let mut hand = Hand::new(
+        rules,
+        &[10_000, 10_000],
+        0,
+        deal(&["As Ah", "Kd Kh"], BOARD),
+    )
+    .unwrap();
+    hand.act(Action::Raise(4000)).unwrap();
+    hand.act(Action::Call).unwrap();
+    check_down(&mut hand);
+    assert_eq!(hand.result().unwrap().house(), 100);
+}
+
+#[test]
 fn no_flop_no_drop_and_uncalled_chips_are_not_raked() {
     let three = |r: Rake| {
         let rules = TableRules::no_limit_holdem(1, 2).with_rake(r);
@@ -238,6 +299,7 @@ fn a_raked_hand_saves_and_restores() {
         cap: 4,
         no_flop: true,
         time: 1,
+        by_players: true,
     });
     let mut hand = Hand::new(rules, &[100, 100], 0, deal(&["As Ah", "Kd Kh"], BOARD)).unwrap();
     hand.act(Action::Raise(40)).unwrap();
@@ -325,6 +387,7 @@ fn random_play_with_rake_conserves_chips() {
             cap: next() % 3 * 7,
             no_flop: next() % 2 == 0,
             time: next() % 3,
+            by_players: next() % 2 == 0,
         };
         let rules = base.with_rake(r);
         let players = 2 + (next() % 5) as usize;

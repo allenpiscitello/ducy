@@ -90,6 +90,12 @@ pub struct TableSnapshot {
     /// A bomb pot every few hands.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) bomb_pots: Option<crate::BombPots>,
+    /// The bomb pot button's seat, if there is one yet.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) bomb_button: Option<usize>,
+    /// The last hand was a bomb pot with the bomb pot button.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) after_bomb: bool,
 }
 
 /// The tournament snapshot format: one with any other version is refused.

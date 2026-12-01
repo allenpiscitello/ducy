@@ -54,6 +54,11 @@ pub struct Rake {
     /// Time: what each player dealt in pays the house once the hand is
     /// over, from their stack (less if they have less). 0: none.
     pub time: u64,
+    /// A shorter-handed hand pays a lower cap, as at the big sites: of the
+    /// players dealt in, 2 pay a quarter of `cap`, 3 a half, 4 three
+    /// quarters, and 5 or more all of it (see [`Rake::cap_for`]). The share
+    /// of the pot (`percent`) is the same.
+    pub by_players: bool,
 }
 
 impl Rake {
@@ -63,6 +68,22 @@ impl Rake {
     /// Whether it takes anything.
     pub fn is_none(&self) -> bool {
         self.percent == 0 && self.time == 0
+    }
+
+    /// The cap for a hand dealt to `players` (0: no cap): `cap`, or with
+    /// [`Rake::by_players`] its quarters by how many were dealt in.
+    pub fn cap_for(&self, players: usize) -> u64 {
+        if !self.by_players || self.cap == 0 {
+            return self.cap;
+        }
+        let quarters = match players {
+            0..=2 => 1,
+            3 => 2,
+            4 => 3,
+            _ => 4,
+        };
+        let cap = u128::from(self.cap) * quarters / 4;
+        cap as u64
     }
 }
 

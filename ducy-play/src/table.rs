@@ -158,22 +158,40 @@ pub struct TableView {
     /// ante is in the hand's events, while `ante` is the table's.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bomb_pot: bool,
+    /// The bomb pot button's seat, at a table with one ([`BombPots::button`])
+    /// once the first hand is dealt.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bomb_button: Option<usize>,
     /// What the house took from the hand, once it's over: the pots' rake
     /// and everyone's time (see [`crate::Rake`]).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
     pub rake: u64,
 }
 
-/// Bomb pots every few hands at a table (see [`Table::set_bomb_pots`]).
+/// Bomb pots at a table (see [`Table::set_bomb_pots`]): every few hands, or
+/// when the bomb pot button meets the dealer button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BombPots {
     /// Every this many hands: hand `every`, `2 × every`, … is a bomb pot.
+    /// Not used with `button`.
     pub every: u64,
     /// The ante everyone posts in a bomb pot.
     pub ante: u64,
     /// Bomb pots are played on two boards.
     pub double_board: bool,
+    /// A bomb pot button instead of every few hands. It starts on the
+    /// dealer's seat, so the first hand is a bomb pot, and any hand where
+    /// the two buttons are on the same seat is one. After a bomb pot it
+    /// moves one player back (the other way to the dealer button), and the
+    /// dealer button stays where it is for the next hand. When the player
+    /// holding it can't take a button (they left, or sat out), it moves
+    /// back to the next one who can.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub button: bool,
 }
 
 /// One seat as a viewer sees it.
@@ -255,6 +273,12 @@ pub struct Table {
     run_it_twice: bool,
     /// A bomb pot every few hands, if any.
     bomb_pots: Option<BombPots>,
+    /// The bomb pot button's seat ([`BombPots::button`]); `None` until the
+    /// first hand with it, which puts it on the dealer.
+    bomb_button: Option<usize>,
+    /// The last hand was a bomb pot at a table with the bomb pot button: it
+    /// moves back one player, and the dealer button stays, this hand.
+    after_bomb: bool,
 }
 
 /// Where the next hand's cards come from.
@@ -318,6 +342,8 @@ impl Table {
             returning: vec![Return::Ready; n],
             last_blinds: None,
             bomb_pots: None,
+            bomb_button: None,
+            after_bomb: false,
         })
     }
 
@@ -395,7 +421,16 @@ impl Table {
     /// dealt now (with everyone who would play), or `None` if fewer than two
     /// seats would be dealt in.
     pub fn next_positions(&self) -> Option<(usize, usize, usize)> {
-        next_positions(self.seats.len(), self.button, |s| self.will_play(s))
+        let n = self.seats.len();
+        // After a bomb pot with the bomb pot button the dealer stays: the
+        // button moves on from the seat before it.
+        let stays = self.after_bomb && self.bomb_pots.is_some_and(|b| b.button);
+        let from = if stays {
+            (self.button + n - 1) % n
+        } else {
+            self.button
+        };
+        next_positions(n, from, |s| self.will_play(s))
     }
 
     /// Someone new has just sat in `seat` (e.g. moved from another table in
@@ -579,16 +614,31 @@ impl Table {
     }
 
     /// Makes every `every`-th hand a bomb pot from the next hand on: hands
-    /// `every`, `2 × every`, … by [`Table::hand_number`]. Everyone posts the
-    /// ante and no blinds, and the hand starts on the flop (see
+    /// `every`, `2 × every`, … by [`Table::hand_number`]; or, with
+    /// [`BombPots::button`], each hand where the bomb pot button meets the
+    /// dealer button, the first from the next hand. Everyone posts the ante
+    /// and no blinds, and the hand starts on the flop (see
     /// [`TableRules::bomb_pot`]). `None` turns them off. Refused for an
-    /// `every` or `ante` of 0.
+    /// `ante` of 0, or an `every` of 0 without the button.
     pub fn set_bomb_pots(&mut self, bomb_pots: Option<BombPots>) -> Result<(), PlayError> {
-        if bomb_pots.is_some_and(|b| b.every == 0 || b.ante == 0) {
+        if bomb_pots.is_some_and(|b| b.ante == 0 || (b.every == 0 && !b.button)) {
             return Err(PlayError::InvalidSetup);
+        }
+        // Turning the button on (again) starts it on the next dealer; any
+        // other change leaves the cycle where it is.
+        let was = self.bomb_pots.is_some_and(|b| b.button);
+        if !bomb_pots.is_some_and(|b| b.button) || !was {
+            self.bomb_button = None;
+            self.after_bomb = false;
         }
         self.bomb_pots = bomb_pots;
         Ok(())
+    }
+
+    /// The bomb pot button's seat, at a table with one
+    /// ([`BombPots::button`]) once a hand has been dealt with it.
+    pub fn bomb_button(&self) -> Option<usize> {
+        self.bomb_button
     }
 
     /// The bomb pots, if any (see [`Table::set_bomb_pots`]).
@@ -596,12 +646,15 @@ impl Table {
         self.bomb_pots
     }
 
-    /// The rules for hand number `hand`: the table's, or a bomb pot's. Cards
+    /// The rules for hand number `hand`: the table's, or a bomb pot's: every
+    /// few hands, or with the bomb pot button when `buttons_meet`. Cards
     /// `hidden` from the engine can't make a second board, so those bomb
     /// pots are on one.
-    fn rules_for_hand(&self, hand: u64, hidden: bool) -> TableRules {
+    fn rules_for_hand(&self, hand: u64, buttons_meet: bool, hidden: bool) -> TableRules {
         match self.bomb_pots {
-            Some(b) if hand.is_multiple_of(b.every) => {
+            Some(b)
+                if (b.button && buttons_meet) || (!b.button && hand.is_multiple_of(b.every)) =>
+            {
                 self.rules.bomb_pot(b.ante, b.double_board && !hidden)
             }
             _ => self.rules,
@@ -706,10 +759,34 @@ impl Table {
         if core.is_empty() || able.len() < 2 {
             return Err(PlayError::InvalidPlayerCount);
         }
-        let button = (1..=n)
-            .map(|k| (self.button + k) % n)
-            .find(|s| core.contains(s))
-            .expect("someone is in");
+        // With the bomb pot button, the hand after a bomb pot keeps its
+        // dealer (if they can still deal).
+        let bomb_button_on = self.bomb_pots.is_some_and(|b| b.button);
+        let stay = bomb_button_on && self.after_bomb && core.contains(&self.button);
+        let button = if stay {
+            self.button
+        } else {
+            (1..=n)
+                .map(|k| (self.button + k) % n)
+                .find(|s| core.contains(s))
+                .expect("someone is in")
+        };
+        // The bomb pot button: on the dealer at first; one player back after
+        // a bomb pot; and back to the next player who can take a button when
+        // its seat can't (they left, or sat out). The other way round the
+        // table from the dealer button.
+        let back = |from: usize| {
+            (1..=n)
+                .map(|k| (from + n - k) % n)
+                .find(|s| core.contains(s))
+                .expect("someone is in")
+        };
+        let bomb_button = bomb_button_on.then(|| match self.bomb_button {
+            None => button,
+            Some(b) if self.after_bomb || !core.contains(&b) => back(b),
+            Some(b) => b,
+        });
+        let buttons_meet = bomb_button == Some(button);
         let mut cand = able.clone();
         let (sb, bb) = loop {
             let (sb, bb) = blind_seats(&cand, button);
@@ -744,7 +821,7 @@ impl Table {
         // A bomb pot has no blinds: nobody misses or posts any, and someone
         // waiting for the big blind goes on waiting.
         let hidden = matches!(from, DealFrom::Hidden);
-        let rules = self.rules_for_hand(self.hand_number + 1, hidden);
+        let rules = self.rules_for_hand(self.hand_number + 1, buttons_meet, hidden);
         let dealt: Vec<usize> = if rules.bomb_pot {
             dealt.into_iter().filter(|&s| !waiting(s)).collect()
         } else {
@@ -792,6 +869,8 @@ impl Table {
             self.returning[s] = Return::Ready;
         }
         self.button = button;
+        self.bomb_button = bomb_button;
+        self.after_bomb = bomb_button_on && rules.bomb_pot;
         self.last_blinds = Some((sb, bb));
         self.hand_number += 1;
         let stacks: Vec<u64> = dealt.iter().map(|&s| self.stacks[s]).collect();
@@ -942,6 +1021,7 @@ impl Table {
                 pot_runs: Vec::new(),
                 second_board: Vec::new(),
                 bomb_pot: false,
+                bomb_button: self.bomb_button.map(rot),
                 rake: 0,
             };
         };
@@ -1023,6 +1103,7 @@ impl Table {
             pot_runs: hand.pot_runs().to_vec(),
             second_board: hand.second_board().iter().map(Card::to_string).collect(),
             bomb_pot: hand.rules().bomb_pot,
+            bomb_button: self.bomb_button.map(rot),
             rake: result.map_or(0, HandResult::house),
         }
     }
@@ -1278,6 +1359,8 @@ impl Table {
             last_blinds: self.last_blinds,
             run_it_twice: self.run_it_twice,
             bomb_pots: self.bomb_pots,
+            bomb_button: self.bomb_button,
+            after_bomb: self.after_bomb,
         }
     }
 
@@ -1294,6 +1377,7 @@ impl Table {
             || s.button >= n
             || s.dealt.iter().any(|&d| d >= n)
             || s.last_blinds.is_some_and(|(a, b)| a >= n || b >= n)
+            || s.bomb_button.is_some_and(|b| b >= n)
         {
             return Err(bad);
         }
@@ -1348,6 +1432,8 @@ impl Table {
             last_blinds: s.last_blinds,
             run_it_twice: s.run_it_twice,
             bomb_pots: s.bomb_pots,
+            bomb_button: s.bomb_button,
+            after_bomb: s.after_bomb,
         })
     }
 }
