@@ -697,6 +697,7 @@ mod test {
             pot_runs: vec![],
             second_board: vec![],
             bomb_pot: false,
+            bomb_button: None,
             rake: 0,
         }
     }

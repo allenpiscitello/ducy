@@ -211,7 +211,7 @@ fn rake_comes_out_of_each_pot_whether_it_runs_once_or_twice() {
         percent: 1000,
         cap: 0,
         no_flop: true,
-        time: 0,
+        ..Rake::default()
     };
     let mut hand = three_way(rules().with_rake(rake));
     hand.choose_pot_runs(&[1, 2]).unwrap();

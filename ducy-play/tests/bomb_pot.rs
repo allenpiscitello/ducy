@@ -154,6 +154,7 @@ fn bomb_table() -> Table {
             every: 3,
             ante: 5,
             double_board: true,
+            button: false,
         }))
         .unwrap();
     table
@@ -197,6 +198,7 @@ fn bomb_pots_need_an_interval_and_an_ante_and_are_saved() {
             every,
             ante,
             double_board: false,
+            button: false,
         })
     };
     assert_eq!(table.set_bomb_pots(bad(0, 5)), Err(PlayError::InvalidSetup));
@@ -209,4 +211,121 @@ fn bomb_pots_need_an_interval_and_an_ante_and_are_saved() {
     assert_eq!(restored.bomb_pots(), table.bomb_pots());
     table.set_bomb_pots(None).unwrap();
     assert_eq!(table.bomb_pots(), None);
+}
+
+/// `n` bots at PLO 2/5 with the bomb pot button and a $5 ante.
+fn button_table(n: usize) -> Table {
+    let seats = (0..n)
+        .map(|i| TableSeat::with_bot(format!("Bot {i}"), format!("b{i}"), Box::new(MinBettor)))
+        .collect();
+    let mut table = Table::new(TableRules::pot_limit_omaha(2, 5), seats, 500, 9).unwrap();
+    table
+        .set_bomb_pots(Some(BombPots {
+            every: 0,
+            ante: 5,
+            double_board: true,
+            button: true,
+        }))
+        .unwrap();
+    table
+}
+
+/// Deals and plays the next hand: (the dealer's seat, the bomb pot button's
+/// seat, whether it was a bomb pot).
+fn play(table: &mut Table) -> (usize, usize, bool) {
+    table.new_hand().unwrap();
+    let v = table.view(0);
+    let out = (table.button(), table.bomb_button().unwrap(), v.bomb_pot);
+    assert_eq!(
+        v.bomb_button,
+        table.bomb_button(),
+        "seat 0 sees seats as they are"
+    );
+    while table.advance().unwrap() {}
+    out
+}
+
+#[test]
+fn the_bomb_pot_button_meets_the_dealer_button() {
+    let mut table = button_table(4);
+    // The preview knows the dealer stays after a bomb pot.
+    let mut first = button_table(4);
+    play(&mut first);
+    assert_eq!(first.next_positions().map(|(button, _, _)| button), Some(0));
+    let hands: Vec<(usize, usize, bool)> = (0..9).map(|_| play(&mut table)).collect();
+    assert_eq!(
+        hands,
+        vec![
+            // It starts on the dealer: a bomb pot.
+            (0, 0, true),
+            // The dealer stays; the bomb pot button moves back one.
+            (0, 3, false),
+            (1, 3, false),
+            (2, 3, false),
+            // They meet again.
+            (3, 3, true),
+            (3, 2, false),
+            (0, 2, false),
+            (1, 2, false),
+            (2, 2, true),
+        ]
+    );
+    assert_eq!(
+        (0..4).map(|s| table.stack(s)).sum::<u64>(),
+        2000,
+        "no chips lost"
+    );
+}
+
+#[test]
+fn heads_up_every_other_hand_is_a_bomb_pot() {
+    let mut table = button_table(2);
+    let bombs: Vec<bool> = (0..6).map(|_| play(&mut table).2).collect();
+    assert_eq!(bombs, vec![true, false, true, false, true, false]);
+}
+
+#[test]
+fn when_its_holder_leaves_the_bomb_pot_button_moves_back() {
+    // Right after a bomb pot: it moves back past the empty seat.
+    let mut table = button_table(4);
+    assert_eq!(play(&mut table), (0, 0, true));
+    *table.seat_mut(3) = TableSeat::empty();
+    assert_eq!(play(&mut table), (0, 2, false));
+    assert_eq!(play(&mut table), (1, 2, false));
+    assert_eq!(play(&mut table), (2, 2, true));
+
+    // Later on: the holder goes, and it moves back one player.
+    let mut table = button_table(4);
+    play(&mut table);
+    assert_eq!(play(&mut table), (0, 3, false));
+    *table.seat_mut(3) = TableSeat::empty();
+    assert_eq!(play(&mut table), (1, 2, false));
+    assert_eq!(play(&mut table), (2, 2, true));
+}
+
+#[test]
+fn the_bomb_pot_button_is_saved_and_needs_an_ante() {
+    let mut table = button_table(4);
+    play(&mut table);
+    let snap = table.snapshot();
+    let mut restored =
+        Table::restore(&snap, |_| Some(Box::new(MinBettor) as Box<dyn Bot>)).unwrap();
+    assert_eq!(restored.bomb_button(), Some(0));
+    // The restored table goes on where it left off: the dealer stays.
+    assert_eq!(play(&mut restored), (0, 3, false));
+    assert_eq!(play(&mut table), (0, 3, false));
+
+    let no_ante = Some(BombPots {
+        every: 0,
+        ante: 0,
+        double_board: true,
+        button: true,
+    });
+    assert_eq!(table.set_bomb_pots(no_ante), Err(PlayError::InvalidSetup));
+    // Turned off, there's no bomb pot button, and the dealer moves as usual.
+    table.set_bomb_pots(None).unwrap();
+    assert_eq!(table.bomb_button(), None);
+    table.new_hand().unwrap();
+    assert!(!table.view(0).bomb_pot);
+    assert_eq!(table.view(0).bomb_button, None);
 }

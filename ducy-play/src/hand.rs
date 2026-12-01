@@ -1205,8 +1205,17 @@ impl Hand {
         let mut total = self
             .rules
             .chip_down((u128::from(base) * u128::from(r.percent) / u128::from(Rake::ALL)) as u64);
+        // The cap: lower for a short-handed hand (Rake::by_players), in
+        // whole chips and at least one chip.
         if r.cap > 0 {
-            total = total.min(r.cap);
+            let cap = if r.by_players {
+                self.rules
+                    .chip_down(r.cap_for(n))
+                    .max(self.rules.chip.max(1))
+            } else {
+                r.cap
+            };
+            total = total.min(cap);
         }
         if total == 0 {
             return none;
