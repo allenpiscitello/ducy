@@ -595,12 +595,26 @@ impl TableHost {
         self.table.in_hand() && self.table.hand_index(seat).is_some()
     }
 
+    /// The limits a chip request is held to now, with a bank: the minimum,
+    /// and the most a stack may reach. With new settings waiting for the
+    /// next hand, theirs: chips asked for during a hand are added then.
+    fn request_limits(&self) -> Option<(u64, u64)> {
+        let (bank, m) = match &self.pending {
+            Some(p) => (p.buy_in.map(|(min, max)| Bank { min, max }), p.match_stack),
+            None => (self.bank, self.match_stack),
+        };
+        let bank = bank?;
+        Some((
+            bank.min,
+            m.map_or(bank.max, |m| m.most(bank.max, self.biggest)),
+        ))
+    }
+
     /// Whether a stack of `stack` may ask for `amount` more.
     fn check_request(&self, stack: u64, amount: u64) -> Result<(), PlayError> {
-        let bank = self.bank.ok_or(PlayError::IllegalAction)?;
-        let most = self.buy_in_max().unwrap_or(bank.max);
+        let (min, most) = self.request_limits().ok_or(PlayError::IllegalAction)?;
         let after = stack + amount;
-        if amount == 0 || after < bank.min || after > most {
+        if amount == 0 || after < min || after > most {
             return Err(PlayError::IllegalAction);
         }
         Ok(())
@@ -651,7 +665,8 @@ impl TableHost {
     /// own); between hands they take effect at once. A later change replaces
     /// one still waiting. No one's chips move: stacks under a new minimum or
     /// over a new maximum stay as they are, and only chip requests from then
-    /// on are held to the new limits. Refused, changing nothing, for
+    /// on are held to the new limits (during the hand too: chips asked for
+    /// then are added at the next one). Refused, changing nothing, for
     /// settings the table can't play, or buy-in limits at a table without a
     /// bank (or none at one with a bank).
     pub fn change_settings(
@@ -1091,20 +1106,19 @@ impl TableHost {
                 self.changed(now)
             }
             (Command::RequestChips { amount }, Some(i)) => {
-                let Some(bank) = self.bank else {
+                let Some((min, most)) = self.request_limits() else {
                     return reject("this table has no chip requests");
                 };
                 let p = &self.players[i];
                 if amount > 0 {
                     let stack = self.table.stack(p.seat) + p.approved;
                     if self.check_request(stack, amount).is_err() {
-                        let most = self.buy_in_max().unwrap_or(bank.max);
                         let reason = if stack >= most {
                             format!("you already have the most allowed ({most} chips)")
                         } else {
                             format!(
                                 "ask for {} to {} chips",
-                                bank.min.saturating_sub(stack).max(1),
+                                min.saturating_sub(stack).max(1),
                                 most - stack
                             )
                         };
@@ -1703,10 +1717,10 @@ impl TableHost {
                     view.seats[0].cards = None;
                     view.legal = None;
                 }
-                let most = self.buy_in_max();
-                let chips = self.bank.map(|b| ChipsView {
-                    min: b.min,
-                    max: most.unwrap_or(b.max),
+                // What they may ask for: the next hand's limits, if new.
+                let chips = self.request_limits().map(|(min, max)| ChipsView {
+                    min,
+                    max,
                     requested: p.requested,
                     approved: p.approved,
                 });

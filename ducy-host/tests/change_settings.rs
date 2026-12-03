@@ -138,6 +138,10 @@ fn a_change_during_a_hand_waits_for_the_next_one() {
     assert_eq!(r.host().pending_settings(), Some(&new));
     let view = &results(&step).last().unwrap().state;
     assert_eq!((view.small_blind, view.big_blind), (1, 2));
+    // A request now is for the next hand: held to its limits.
+    let seq = r.host().seq();
+    r.event(cmd("a", Command::RequestChips { amount: 10 }), t + 15);
+    assert_eq!(r.host().seq(), seq, "under the new minimum");
     // Over: the table has the new settings, and stacks are as the hand left them.
     play_out(&mut r, &["a", "b"], t + 20);
     assert_eq!(r.host().settings(), new);
