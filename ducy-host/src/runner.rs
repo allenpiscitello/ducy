@@ -194,10 +194,26 @@ pub enum Event {
         /// The wait between hands.
         after_ms: u64,
     },
+    /// New settings, with people at the table: from the next hand, or at
+    /// once between hands (see [`TableHost::change_settings`]). Settings the
+    /// table can't take are refused ([`Action::Refused`]), changing nothing.
+    Change(Box<TableChange>),
     /// The table as it is.
     State,
     /// The time the last step asked for came.
     Wake,
+}
+
+/// New settings for a running table ([`Event::Change`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableChange {
+    /// The game, as [`RunnerConfig::game`].
+    pub game: String,
+    /// A game rotation, as [`RunnerConfig::rotation`].
+    pub rotation: Vec<RotationGame>,
+    /// The table's settings. With a rotation, its rules are the rotation's
+    /// for the next hand.
+    pub settings: crate::TableSettings,
 }
 
 /// An engine result: the host's view and everything the club needs from it.
@@ -434,6 +450,8 @@ pub struct TableRunner {
     host: TableHost,
     id: String,
     game: String,
+    /// The game from the next hand, changed during this one.
+    next_game: Option<String>,
     rotation: Vec<RotationGame>,
     idle_ms: u64,
     ask_ms: u64,
@@ -473,6 +491,7 @@ impl TableRunner {
             host,
             id: config.id,
             game: config.game,
+            next_game: None,
             rotation: config.rotation,
             idle_ms: config.idle_ms,
             ask_ms: config.ask_ms,
@@ -599,6 +618,7 @@ impl TableRunner {
                     self.state();
                 }
             }
+            Event::Change(c) => self.change(*c),
             Event::State => self.state(),
             Event::Wake => self.wake(),
         }
@@ -634,6 +654,41 @@ impl TableRunner {
         };
         match res {
             Ok(out) => self.took(out, None),
+            Err(e) => {
+                self.actions.push(Action::Refused {
+                    reason: e.to_string(),
+                });
+                self.state();
+            }
+        }
+    }
+
+    /// New settings: the table's from the next hand (at once between
+    /// hands), the game and rotation for the hands dealt from then on.
+    fn change(&mut self, c: TableChange) {
+        let TableChange {
+            game,
+            rotation,
+            mut settings,
+        } = c;
+        // With a rotation, the table plays the next hand's game of it.
+        let next = self.host.table().hand_number() + 1;
+        if let Some((i, _)) = rotation_at(&rotation, next) {
+            settings.rules = rotation[i].rules;
+        }
+        let t = self.time();
+        match self.host.change_settings(settings, t) {
+            Ok(out) => {
+                self.rotation = rotation;
+                // The hand in play keeps its game, for its fair-deal results.
+                if self.host.table().in_hand() {
+                    self.next_game = Some(game);
+                } else {
+                    self.game = game;
+                    self.next_game = None;
+                }
+                self.took(out, None);
+            }
             Err(e) => {
                 self.actions.push(Action::Refused {
                     reason: e.to_string(),
@@ -802,6 +857,9 @@ impl TableRunner {
             return;
         }
         let t = self.time();
+        if let Some(game) = self.next_game.take() {
+            self.game = game;
+        }
         let switched = self.rotate(t);
         let round = self.round.take();
         // A picked seed replaces the round's, and its hand gets no results.

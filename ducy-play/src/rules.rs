@@ -216,7 +216,9 @@ impl TableRules {
         self
     }
 
-    pub(crate) fn validate(&self) -> Result<(), PlayError> {
+    /// Whether a table can play these rules: the error a table would refuse
+    /// them with, if any (see [`crate::Table::set_rules`]).
+    pub fn validate(&self) -> Result<(), PlayError> {
         if self.small_blind == 0
             || self.big_blind == 0
             || self.small_blind > self.big_blind
