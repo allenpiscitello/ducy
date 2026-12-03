@@ -23,7 +23,7 @@
 
 use ducy::deck::{Card, Deck};
 
-use ducy_play::{Action, Awaiting, Bot, PlayError, Table, TableRules, TableView};
+use ducy_play::{Action, Awaiting, BombPots, Bot, PlayError, Table, TableRules, TableView};
 
 use crate::snapshot::{HostSnapshot, PlayerSnapshot, SNAPSHOT_VERSION};
 
@@ -309,6 +309,29 @@ impl MatchStack {
     }
 }
 
+/// A table's settings that can change while people sit at it
+/// ([`TableHost::change_settings`]): all of them, as they're to be.
+/// [`TableHost::settings`] gives the table's own, to change some of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TableSettings {
+    /// The game, blinds, ante and rake.
+    pub rules: TableRules,
+    /// The buy-in limits (min, max), at a table with a bank; `None` at one
+    /// without. Stacks already at the table stay as they are: only chip
+    /// requests from then on are held to them.
+    pub buy_in: Option<(u64, u64)>,
+    /// Match the stack, with a bank.
+    pub match_stack: Option<MatchStack>,
+    /// Bomb pots (see [`Table::set_bomb_pots`]).
+    pub bomb_pots: Option<BombPots>,
+    /// How long a person has to act (0: no limit).
+    pub turn_ms: u64,
+    /// How long a person may sit out (0: no limit; see
+    /// [`TableHost::set_sit_out_limit`]).
+    pub sit_out_limit_ms: u64,
+}
+
 /// Hands a disconnected person can miss before they're removed.
 pub const DROP_AFTER_HANDS: u32 = 3;
 
@@ -362,6 +385,9 @@ pub struct TableHost {
     run_answers: Vec<(usize, bool)>,
     /// A time bank added to this turn's clock: whose (client id), and how much.
     time_bank: Option<(String, u64)>,
+    /// Settings for the next hand, changed during this one
+    /// ([`Self::change_settings`]).
+    pending: Option<TableSettings>,
 }
 
 /// Most characters kept from a player's name.
@@ -419,6 +445,7 @@ impl TableHost {
             time_bank: None,
             paused_at: None,
             run_answers: Vec::new(),
+            pending: None,
         }
     }
 
@@ -602,6 +629,83 @@ impl TableHost {
         Ok(self.changed(now))
     }
 
+    /// The table's settings now (not any waiting for the next hand).
+    pub fn settings(&self) -> TableSettings {
+        TableSettings {
+            rules: *self.table.rules(),
+            buy_in: self.buy_in_limits(),
+            match_stack: self.match_stack,
+            bomb_pots: self.table.bomb_pots(),
+            turn_ms: self.turn_ms,
+            sit_out_limit_ms: self.sit_out_limit_ms,
+        }
+    }
+
+    /// Settings waiting for the next hand ([`Self::change_settings`]), if any.
+    pub fn pending_settings(&self) -> Option<&TableSettings> {
+        self.pending.as_ref()
+    }
+
+    /// Changes the table's settings with people at it, from the next hand:
+    /// during a hand they wait until it's over (the hand in play keeps its
+    /// own); between hands they take effect at once. A later change replaces
+    /// one still waiting. No one's chips move: stacks under a new minimum or
+    /// over a new maximum stay as they are, and only chip requests from then
+    /// on are held to the new limits. Refused, changing nothing, for
+    /// settings the table can't play, or buy-in limits at a table without a
+    /// bank (or none at one with a bank).
+    pub fn change_settings(
+        &mut self,
+        settings: TableSettings,
+        now: u64,
+    ) -> Result<Vec<Outgoing>, PlayError> {
+        self.check_settings(&settings)?;
+        self.pending = Some(settings);
+        // Between hands, changed() takes them in now.
+        Ok(self.changed(now))
+    }
+
+    /// Whether this table can take `s`.
+    fn check_settings(&self, s: &TableSettings) -> Result<(), PlayError> {
+        s.rules.validate()?;
+        match (s.buy_in, self.bank) {
+            (None, None) => {}
+            (Some((min, max)), Some(_)) if min > 0 && max >= min => {}
+            _ => return Err(PlayError::InvalidSetup),
+        }
+        if let Some(m) = s.match_stack {
+            let max = s.buy_in.map_or(0, |(_, max)| max);
+            if s.buy_in.is_none() || m.percent == 0 || m.percent > 100 || m.cap < max {
+                return Err(PlayError::InvalidSetup);
+            }
+        }
+        if s.bomb_pots
+            .is_some_and(|b| b.ante == 0 || (b.every == 0 && !b.button))
+        {
+            return Err(PlayError::InvalidSetup);
+        }
+        Ok(())
+    }
+
+    /// Takes in the settings waiting for the next hand, between hands.
+    fn apply_pending(&mut self) {
+        if self.table.in_hand() {
+            return;
+        }
+        let Some(s) = self.pending.take() else {
+            return;
+        };
+        // Checked when they were given (or restored), so none of this fails.
+        let _ = self.table.set_rules(s.rules);
+        if s.bomb_pots != self.table.bomb_pots() {
+            let _ = self.table.set_bomb_pots(s.bomb_pots);
+        }
+        self.bank = s.buy_in.map(|(min, max)| Bank { min, max });
+        self.match_stack = s.match_stack;
+        self.turn_ms = s.turn_ms;
+        self.sit_out_limit_ms = s.sit_out_limit_ms;
+    }
+
     /// The current state number; it goes up whenever anything changes.
     pub fn seq(&self) -> u64 {
         self.seq
@@ -740,6 +844,7 @@ impl TableHost {
             refunds: self.refunds.clone(),
             sit_out_limit_ms: self.sit_out_limit_ms,
             time_bank: self.time_bank.clone(),
+            pending: self.pending.clone(),
         }
     }
 
@@ -791,7 +896,7 @@ impl TableHost {
                 must_play: p.must_play,
             })
             .collect();
-        Ok(Self {
+        let mut host = Self {
             table,
             open: s.open.clone(),
             players,
@@ -812,7 +917,14 @@ impl TableHost {
             // Answers to running it twice aren't saved: they're asked again.
             run_answers: Vec::new(),
             time_bank: s.time_bank.clone(),
-        })
+            pending: None,
+        };
+        // Settings waiting for the next hand, as a change would check them.
+        if let Some(p) = &s.pending {
+            host.check_settings(p).map_err(|_| bad)?;
+            host.pending = Some(p.clone());
+        }
+        Ok(host)
     }
 
     /// Whether the seat to act plays without waiting for a person, so the
@@ -1290,6 +1402,7 @@ impl TableHost {
         {
             self.release_seat(i);
         }
+        self.apply_pending();
         // The stacks the next hand starts with, before any top-ups.
         self.note_biggest();
         // Chips approved during the last hand, up to the table maximum: a
@@ -1525,6 +1638,8 @@ impl TableHost {
             while let Some(i) = self.players.iter().position(|p| p.leaving) {
                 self.release_seat(i);
             }
+            // Settings changed during the hand: from the next one.
+            self.apply_pending();
         }
         self.note_biggest();
         // A hidden hand at showdown doesn't wait for anyone who can't show,

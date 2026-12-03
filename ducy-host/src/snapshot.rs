@@ -103,4 +103,10 @@ pub struct HostSnapshot {
     /// A time bank running on this turn: whose, and how much was added.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) time_bank: Option<(String, u64)>,
+    /// Settings waiting for the next hand ([`crate::TableHost::change_settings`]).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub(crate) pending: Option<crate::TableSettings>,
 }

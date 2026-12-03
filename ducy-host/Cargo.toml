@@ -34,3 +34,7 @@ serde_json = "1"
 [[test]]
 name = "snapshot"
 required-features = ["serde"]
+
+[[test]]
+name = "change_settings"
+required-features = ["serde"]
