@@ -178,7 +178,10 @@ impl Follower {
                 self.real.contributed[p] += added;
                 self.real.current_bet = to;
             }
-            Event::Award { .. }
+            // A splash pot's house chips aren't on the tree: sizes are read
+            // against the players' chips alone.
+            Event::Splash { .. }
+            | Event::Award { .. }
             | Event::Rake { .. }
             | Event::Time { .. }
             | Event::Reveal { .. }

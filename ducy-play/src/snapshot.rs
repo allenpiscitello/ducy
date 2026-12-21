@@ -96,6 +96,9 @@ pub struct TableSnapshot {
     /// The last hand was a bomb pot with the bomb pot button.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) after_bomb: bool,
+    /// The splash waiting for the next hand, 0 for none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) next_splash: u64,
 }
 
 /// The tournament snapshot format: one with any other version is refused.

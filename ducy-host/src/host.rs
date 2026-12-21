@@ -643,6 +643,14 @@ impl TableHost {
         Ok(self.changed(now))
     }
 
+    /// Makes the next hand dealt a splash pot of `amount` chips from the
+    /// house, 0 for none (see [`Table::set_splash`]). The hand's events
+    /// start with [`ducy_play::Event::Splash`], so everyone sees it before
+    /// the cards.
+    pub fn set_splash(&mut self, amount: u64) {
+        self.table.set_splash(amount);
+    }
+
     /// The table's settings now (not any waiting for the next hand).
     pub fn settings(&self) -> TableSettings {
         TableSettings {

@@ -43,6 +43,7 @@ console.log(hand.result());
 | `button` | the button's seat |
 | `seed` | optional seed for the shuffle |
 | `cards` + `board` | an exact deal instead of a shuffle, e.g. `["As Ah", "Kd Kh"]` and `"2c 7d 9h Jc 3s"` |
+| `splash` | optional: chips from the house in the main pot before the deal (a splash pot); recorded as a `splash` event and raked with the pot |
 
 ## Methods
 
