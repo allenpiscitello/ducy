@@ -198,6 +198,13 @@ pub enum Event {
     /// once between hands (see [`TableHost::change_settings`]). Settings the
     /// table can't take are refused ([`Action::Refused`]), changing nothing.
     Change(Box<TableChange>),
+    /// The next hand dealt is a splash pot: `amount` chips from the house
+    /// in its main pot before the deal, 0 for none (see
+    /// [`TableHost::set_splash`]). For that hand only.
+    Splash {
+        /// Chips from the house.
+        amount: u64,
+    },
     /// The table as it is.
     State,
     /// The time the last step asked for came.
@@ -619,6 +626,7 @@ impl TableRunner {
                 }
             }
             Event::Change(c) => self.change(*c),
+            Event::Splash { amount } => self.host.set_splash(amount),
             Event::State => self.state(),
             Event::Wake => self.wake(),
         }

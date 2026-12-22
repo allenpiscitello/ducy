@@ -51,6 +51,9 @@ struct HandConfig {
     /// Exact five-card board, e.g. `"2c 7d 9h Jc 3s"`. Requires `cards`.
     #[serde(default)]
     board: Option<String>,
+    /// A splash pot: chips from the house in the main pot before the deal.
+    #[serde(default)]
+    splash: u64,
 }
 
 impl HandConfig {
@@ -153,6 +156,9 @@ struct StateJs {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum EventJs {
+    Splash {
+        amount: u64,
+    },
     Ante {
         seat: usize,
         amount: u64,
@@ -227,6 +233,7 @@ enum EventJs {
 impl From<&Event> for EventJs {
     fn from(e: &Event) -> Self {
         match e {
+            Event::Splash { amount } => Self::Splash { amount: *amount },
             Event::Ante { seat, amount } => Self::Ante {
                 seat: *seat,
                 amount: *amount,
@@ -320,6 +327,12 @@ struct ResultJs {
     payouts: Vec<u64>,
     final_stacks: Vec<u64>,
     net: Vec<i64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    splash: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn street_name(street: Street) -> &'static str {
@@ -361,8 +374,8 @@ fn chips(amount: Option<f64>) -> Result<u64, JsError> {
 /// Config fields: `game` (`"holdem"` | `"omaha"`), `hole_cards` (Omaha: 4, 5
 /// or 6), `betting` (`"no_limit"` | `"pot_limit"`, defaulting to no-limit
 /// Hold'em and pot-limit Omaha), `small_blind`, `big_blind`, `ante`,
-/// `stacks`, `button`, and either `seed` (shuffled deal) or `cards` +
-/// `board` (exact deal).
+/// `stacks`, `button`, either `seed` (shuffled deal) or `cards` + `board`
+/// (exact deal), and `splash` (chips from the house in the main pot).
 #[wasm_bindgen]
 pub struct PokerHand {
     hand: Hand,
@@ -376,7 +389,15 @@ impl PokerHand {
             serde_wasm_bindgen::from_value(config).map_err(|e| JsError::new(&e.to_string()))?;
         let rules = config.rules()?;
         let deal = config.deal(rules.variant)?;
-        let hand = Hand::new(rules, &config.stacks, config.button, deal).map_err(play_err)?;
+        let hand = Hand::with_splash(
+            rules,
+            &config.stacks,
+            config.button,
+            deal,
+            &[],
+            config.splash,
+        )
+        .map_err(play_err)?;
         Ok(Self { hand })
     }
 
@@ -461,8 +482,8 @@ impl PokerHand {
     }
 
     /// Everything that has happened, in order, as objects with a `type` of
-    /// `ante`, `small_blind`, `big_blind`, `fold`, `check`, `call`, `bet`,
-    /// `raise`, `board` or `award`.
+    /// `splash`, `ante`, `small_blind`, `big_blind`, `fold`, `check`,
+    /// `call`, `bet`, `raise`, `board` or `award` (among others).
     pub fn events(&self) -> Result<JsValue, JsError> {
         let events: Vec<EventJs> = self.hand.events().iter().map(Into::into).collect();
         to_js(&events)
@@ -499,6 +520,7 @@ impl PokerHand {
             payouts: r.payouts.clone(),
             final_stacks: r.final_stacks.clone(),
             net: r.net.clone(),
+            splash: r.splash,
         })
     }
 }

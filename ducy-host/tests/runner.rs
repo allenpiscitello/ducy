@@ -776,3 +776,19 @@ fn auto_deal_deals_each_hand_after_the_hosts_wait() {
     assert_eq!(step.deal_at, None);
     assert!(run_until(&mut r, step.wake, at + 120_000, dealt).is_none());
 }
+
+#[test]
+fn a_splash_goes_in_the_next_hand_only() {
+    let mut r = runner(20_000, RunnerConfig::default());
+    r.event(Event::Splash { amount: 50 }, 0);
+    sit(&mut r, "a", 0, true, 0);
+    let step = sit(&mut r, "b", 1, true, 0);
+    let (_, step) = run_until(&mut r, step.wake, 20_000, dealt).expect("dealt");
+    // Everyone sees it before the cards: the hand's first event.
+    let res = results(&step);
+    let state = &res.last().expect("a result").state;
+    assert_eq!(state.splash, 50);
+    assert_eq!(state.events[0], ducy_play::Event::Splash { amount: 50 });
+    assert_eq!(state.pot, 53);
+    assert_eq!(r.host().table().next_splash(), 0);
+}

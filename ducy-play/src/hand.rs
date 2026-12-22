@@ -103,6 +103,14 @@ pub struct LegalActions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
 pub enum Event {
+    /// Chips the house put in the main pot before the deal (a splash pot,
+    /// see [`Hand::with_splash`]). They belong to no seat: everyone dealt in
+    /// can win them, and they don't change what anyone has to call. Always
+    /// the hand's first event.
+    Splash {
+        /// Chips added.
+        amount: u64,
+    },
     /// A seat posted an ante.
     Ante {
         /// The seat, as an index into the hand's stacks.
@@ -253,18 +261,34 @@ pub struct HandResult {
     /// What each seat paid the house (see [`crate::Rake`]): its share of the
     /// rake, by what it put in the pots (uncalled chips aside), whether it
     /// won or not, and its time. Adds up to every pot's rake and every
-    /// [`Event::Time`]. Empty when the house took nothing.
+    /// [`Event::Time`], less the rake on the splash (`splash_rake`), which
+    /// no seat paid. Empty when no seat paid anything.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub rake: Vec<u64>,
+    /// The house's chips added to the main pot before the deal
+    /// ([`Event::Splash`]); 0 for none.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+    pub splash: u64,
+    /// The splash's share of the rake: the main pot's rake is taken on the
+    /// splash too, and this part of it came from the splash rather than any
+    /// seat's chips. The house paid out `splash - splash_rake` net.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+    pub splash_rake: u64,
+}
+
+#[cfg(feature = "serde")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl HandResult {
-    /// What the house took from the hand in all.
+    /// What the house took from the hand in all: the seats' rake and time,
+    /// and the rake on the splash.
     pub fn house(&self) -> u64 {
-        self.rake.iter().sum()
+        self.rake.iter().sum::<u64>() + self.splash_rake
     }
 }
 
@@ -378,6 +402,8 @@ pub struct Hand {
     to_act: Option<usize>,
     events: Vec<Event>,
     result: Option<HandResult>,
+    /// The house's chips in the main pot ([`Hand::with_splash`]).
+    splash: u64,
 }
 
 impl Hand {
@@ -402,6 +428,24 @@ impl Hand {
         deal: Deal,
         posts: &[Post],
     ) -> Result<Self, PlayError> {
+        Self::with_splash(rules, stacks, button, deal, posts, 0)
+    }
+
+    /// Like [`Hand::with_posts`], with a splash pot: `splash` chips from the
+    /// house go into the main pot before the antes and blinds
+    /// ([`Event::Splash`], the hand's first event). They belong to no seat:
+    /// every seat dealt in can win them (with side pots, they're in the main
+    /// pot), they don't change what anyone has to call, and they're raked
+    /// with the pot like any chips in it (see [`HandResult::splash_rake`]).
+    /// A splash of 0 is no splash.
+    pub fn with_splash(
+        rules: TableRules,
+        stacks: &[u64],
+        button: usize,
+        deal: Deal,
+        posts: &[Post],
+        splash: u64,
+    ) -> Result<Self, PlayError> {
         // A double board's second board is the five cards after the first.
         let second = if rules.double_board {
             let rest = deal.rest();
@@ -412,7 +456,7 @@ impl Hand {
         } else {
             None
         };
-        let mut hand = Self::start(rules, stacks, button, &deal, posts, second)?;
+        let mut hand = Self::start(rules, stacks, button, &deal, posts, splash, second)?;
         hand.deal = Some(deal);
         Ok(hand)
     }
@@ -429,19 +473,34 @@ impl Hand {
         dealer: &dyn Dealer,
         posts: &[Post],
     ) -> Result<Self, PlayError> {
+        Self::with_dealer_splash(rules, stacks, button, dealer, posts, 0)
+    }
+
+    /// Like [`Hand::with_dealer`], with a splash pot (see
+    /// [`Hand::with_splash`]).
+    pub fn with_dealer_splash(
+        rules: TableRules,
+        stacks: &[u64],
+        button: usize,
+        dealer: &dyn Dealer,
+        posts: &[Post],
+        splash: u64,
+    ) -> Result<Self, PlayError> {
         if rules.double_board {
             return Err(PlayError::InvalidSetup);
         }
-        Self::start(rules, stacks, button, dealer, posts, None)
+        Self::start(rules, stacks, button, dealer, posts, splash, None)
     }
 
     /// Starts a hand; `second` is a double board's second board.
+    #[allow(clippy::too_many_arguments)]
     fn start(
         rules: TableRules,
         stacks: &[u64],
         button: usize,
         dealer: &dyn Dealer,
         posts: &[Post],
+        splash: u64,
         second: Option<Vec<Card>>,
     ) -> Result<Self, PlayError> {
         rules.validate()?;
@@ -508,12 +567,17 @@ impl Hand {
             to_act: None,
             events: Vec::new(),
             result: None,
+            splash,
         };
         // A double board is played like running it twice from the start:
         // each pot split between the two boards.
         if let Some(second) = second {
             hand.runs = 2;
             hand.second_board = second;
+        }
+        // The splash is in the pot before anyone posts anything.
+        if splash > 0 {
+            hand.events.push(Event::Splash { amount: splash });
         }
         hand.post_forced_bets();
         // A bomb pot has no blinds to make up, and no preflop betting: it
@@ -640,8 +704,7 @@ impl Hand {
             let max_to = match self.rules.structure {
                 BettingStructure::NoLimit => all_in_to,
                 BettingStructure::PotLimit => {
-                    let pot: u64 = self.seats.iter().map(|o| o.contributed).sum();
-                    let cap = self.current_bet + pot + to_call;
+                    let cap = self.current_bet + self.pot() + to_call;
                     if cap >= all_in_to {
                         all_in_to
                     } else {
@@ -1082,8 +1145,15 @@ impl Hand {
             .map(|h| h.unwrap_or_else(Deck::empty))
             .collect();
 
-        let built = build_pots(&contributed, &out);
-        let (pot_rake, mut paid) = self.rake_pots(&contributed, &built);
+        let mut built = build_pots(&contributed, &out);
+        // The splash is in the main pot, for everyone still in.
+        if self.splash > 0 {
+            match built.first_mut() {
+                Some(main) => main.0 += self.splash,
+                None => built.push((self.splash, (0..n).filter(|&s| !out[s]).collect())),
+            }
+        }
+        let (pot_rake, mut paid, splash_rake) = self.rake_pots(&contributed, &built);
         for (index, ((amount, eligible), rake)) in built.into_iter().zip(pot_rake).enumerate() {
             if rake > 0 {
                 self.events.push(Event::Rake {
@@ -1175,16 +1245,23 @@ impl Hand {
             final_stacks,
             net,
             rake: paid,
+            splash: self.splash,
+            splash_rake,
         });
         Ok(())
     }
 
     /// The rake (see [`crate::Rake`]) for pots `pots` (as built from
-    /// `contributed`): what's taken from each pot, by its size, and each
-    /// seat's share of it, by what it put in less any uncalled chips.
-    fn rake_pots(&self, contributed: &[u64], pots: &[(u64, Vec<usize>)]) -> (Vec<u64>, Vec<u64>) {
+    /// `contributed`, the splash in the main pot): what's taken from each
+    /// pot, by its size; each seat's share of it, by what it put in less any
+    /// uncalled chips; and the splash's share, by its size.
+    fn rake_pots(
+        &self,
+        contributed: &[u64],
+        pots: &[(u64, Vec<usize>)],
+    ) -> (Vec<u64>, Vec<u64>, u64) {
         let n = contributed.len();
-        let none = (vec![0; pots.len()], vec![0; n]);
+        let none = (vec![0; pots.len()], vec![0; n], 0);
         let r = self.rules.rake;
         if r.percent == 0 || (r.no_flop && self.street == Street::Preflop) {
             return none;
@@ -1201,7 +1278,8 @@ impl Hand {
                 raked[top] = next.min(contributed[top]);
             }
         }
-        let base: u64 = raked.iter().sum();
+        let from_seats: u64 = raked.iter().sum();
+        let base = from_seats + self.splash;
         let mut total = self
             .rules
             .chip_down((u128::from(base) * u128::from(r.percent) / u128::from(Rake::ALL)) as u64);
@@ -1221,15 +1299,17 @@ impl Hand {
             return none;
         }
         // The uncalled chips are the top of the last pots.
-        let mut uncalled: u64 = contributed.iter().sum::<u64>() - base;
+        let mut uncalled: u64 = contributed.iter().sum::<u64>() - from_seats;
         let mut room: Vec<u64> = pots.iter().map(|p| p.0).collect();
         for p in room.iter_mut().rev() {
             let off = uncalled.min(*p);
             *p -= off;
             uncalled -= off;
         }
-        // Each pot gives by its size, and each seat pays by what it put in.
-        (shares(total, &room), shares(total, &raked))
+        // Each pot gives by its size. The seats and the splash pay by what
+        // they put in, and each seat by what it put in.
+        let split = shares(total, &[from_seats, self.splash]);
+        (shares(total, &room), shares(split[0], &raked), split[1])
     }
 
     /// The outcome once the hand is complete.
@@ -1309,9 +1389,16 @@ impl Hand {
         self.seats[seat].all_in()
     }
 
-    /// Total chips in the middle, including bets on the current street.
+    /// Total chips in the middle, including bets on the current street and
+    /// any splash.
     pub fn pot(&self) -> u64 {
-        self.seats.iter().map(|s| s.contributed).sum()
+        self.seats.iter().map(|s| s.contributed).sum::<u64>() + self.splash
+    }
+
+    /// The house's chips added to the main pot before the deal
+    /// ([`Hand::with_splash`]); 0 for none.
+    pub fn splash(&self) -> u64 {
+        self.splash
     }
 
     /// The highest bet on the current street.
@@ -1380,7 +1467,8 @@ impl Hand {
             deal = deal.with_rest(s.rest.clone()).map_err(bad)?;
         }
         let posts = posts_of(s);
-        let mut hand = Self::with_posts(s.rules, &s.stacks, s.button, deal, &posts).map_err(bad)?;
+        let mut hand = Self::with_splash(s.rules, &s.stacks, s.button, deal, &posts, splash_of(s))
+            .map_err(bad)?;
         hand.offer_run_twice(s.run_offer);
         for e in &s.events {
             if let Event::Runs { pots, .. } = e {
@@ -1410,8 +1498,15 @@ impl Hand {
         let dealer = HiddenDeal {
             players: s.stacks.len(),
         };
-        let mut hand =
-            Self::with_dealer(s.rules, &s.stacks, s.button, &dealer, &posts_of(s)).map_err(bad)?;
+        let mut hand = Self::with_dealer_splash(
+            s.rules,
+            &s.stacks,
+            s.button,
+            &dealer,
+            &posts_of(s),
+            splash_of(s),
+        )
+        .map_err(bad)?;
         for e in &s.events {
             match e {
                 Event::Fold { .. } => hand.act(Action::Fold),
@@ -1461,6 +1556,17 @@ fn shares(total: u64, parts: &[u64]) -> Vec<u64> {
         odd -= 1;
     }
     out
+}
+
+/// The splash a saved hand started with, 0 for none.
+fn splash_of(s: &HandSnapshot) -> u64 {
+    s.events
+        .iter()
+        .find_map(|e| match *e {
+            Event::Splash { amount } => Some(amount),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 /// The extra blinds a saved hand started with.

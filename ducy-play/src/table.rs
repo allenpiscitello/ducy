@@ -169,6 +169,11 @@ pub struct TableView {
     /// and everyone's time (see [`crate::Rake`]).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
     pub rake: u64,
+    /// The house's chips in this hand's main pot, a splash pot
+    /// ([`Table::set_splash`], [`Event::Splash`]); 0 for none. Included in
+    /// `pot`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+    pub splash: u64,
 }
 
 /// Bomb pots at a table (see [`Table::set_bomb_pots`]): every few hands, or
@@ -279,6 +284,8 @@ pub struct Table {
     /// The last hand was a bomb pot at a table with the bomb pot button: it
     /// moves back one player, and the dealer button stays, this hand.
     after_bomb: bool,
+    /// A splash for the next hand dealt ([`Table::set_splash`]), 0 for none.
+    next_splash: u64,
 }
 
 /// Where the next hand's cards come from.
@@ -344,6 +351,7 @@ impl Table {
             bomb_pots: None,
             bomb_button: None,
             after_bomb: false,
+            next_splash: 0,
         })
     }
 
@@ -646,6 +654,21 @@ impl Table {
         self.bomb_pots
     }
 
+    /// Makes the next hand dealt a splash pot: `amount` chips from the house
+    /// go into its main pot before the antes and blinds (see
+    /// [`Hand::with_splash`]). Only that hand: the splash is used up when
+    /// it's dealt. It can be set during a hand, for the next one; 0 takes
+    /// it back.
+    pub fn set_splash(&mut self, amount: u64) {
+        self.next_splash = amount;
+    }
+
+    /// The splash waiting for the next hand (see [`Table::set_splash`]), 0
+    /// for none.
+    pub fn next_splash(&self) -> u64 {
+        self.next_splash
+    }
+
     /// The rules for hand number `hand`: the table's, or a bomb pot's: every
     /// few hands, or with the bomb pot button when `buttons_meet`. Cards
     /// `hidden` from the engine can't make a second board, so those bomb
@@ -876,29 +899,39 @@ impl Table {
         let stacks: Vec<u64> = dealt.iter().map(|&s| self.stacks[s]).collect();
         let button = dealt.iter().position(|&s| s == self.button).expect("dealt");
         let (variant, players) = (self.rules.variant, dealt.len());
+        let splash = self.next_splash;
         self.hand = Some(match from {
             DealFrom::Random => {
                 let seed = self.seed.map(|s| s.wrapping_add(self.hand_number * 7919));
-                Hand::with_posts(
+                Hand::with_splash(
                     rules,
                     &stacks,
                     button,
                     Deal::random(variant, players, seed)?,
                     &posts,
+                    splash,
                 )?
             }
             #[cfg(feature = "fair-deal")]
-            DealFrom::Seed(seed) => Hand::with_posts(
+            DealFrom::Seed(seed) => Hand::with_splash(
                 rules,
                 &stacks,
                 button,
                 Deal::from_seed(variant, players, &seed)?,
                 &posts,
+                splash,
             )?,
-            DealFrom::Hidden => {
-                Hand::with_dealer(rules, &stacks, button, &HiddenDeal { players }, &posts)?
-            }
+            DealFrom::Hidden => Hand::with_dealer_splash(
+                rules,
+                &stacks,
+                button,
+                &HiddenDeal { players },
+                &posts,
+                splash,
+            )?,
         });
+        // Used up by the hand it's in.
+        self.next_splash = 0;
         if let Some(h) = &mut self.hand {
             h.offer_run_twice(self.run_it_twice);
         }
@@ -1023,6 +1056,7 @@ impl Table {
                 bomb_pot: false,
                 bomb_button: self.bomb_button.map(rot),
                 rake: 0,
+                splash: 0,
             };
         };
         let result = hand.result();
@@ -1105,6 +1139,7 @@ impl Table {
             bomb_pot: hand.rules().bomb_pot,
             bomb_button: self.bomb_button.map(rot),
             rake: result.map_or(0, HandResult::house),
+            splash: hand.splash(),
         }
     }
 
@@ -1289,7 +1324,8 @@ fn rotate_event(e: &Event, rot: impl Fn(usize) -> usize) -> Event {
         | Event::Forfeit { seat }
         | Event::Award { seat, .. }
         | Event::Time { seat, .. } => *seat = rot(*seat),
-        Event::Board { .. }
+        Event::Splash { .. }
+        | Event::Board { .. }
         | Event::Runs { .. }
         | Event::SecondBoard { .. }
         | Event::Rake { .. } => {}
@@ -1361,6 +1397,7 @@ impl Table {
             bomb_pots: self.bomb_pots,
             bomb_button: self.bomb_button,
             after_bomb: self.after_bomb,
+            next_splash: self.next_splash,
         }
     }
 
@@ -1434,6 +1471,7 @@ impl Table {
             bomb_pots: s.bomb_pots,
             bomb_button: s.bomb_button,
             after_bomb: s.after_bomb,
+            next_splash: s.next_splash,
         })
     }
 }

@@ -173,8 +173,36 @@ pub fn shown_pots(seats: &[SeatChips], events: &[Event]) -> Option<Pots> {
             .collect()
     };
     let folded: Vec<bool> = seats.iter().map(|s| s.folded).collect();
-    let pots = split_pots(&gathered, &folded);
+    let mut pots = split_pots(&gathered, &folded);
+    // A splash is in the main pot from the start.
+    let splash = splash_in(events);
+    if splash > 0 {
+        match pots.pots.first_mut() {
+            Some(main) => main.amount += splash,
+            None => pots.pots.push(ShownPot {
+                amount: splash,
+                eligible: (0..seats.len())
+                    .filter(|&i| {
+                        let s = &seats[i];
+                        !s.folded && !s.empty && !s.sitting_out
+                    })
+                    .collect(),
+            }),
+        }
+    }
     (pots.pots.len() > 1 || pots.uncalled.is_some()).then_some(pots)
+}
+
+/// The house's chips in the hand's main pot ([`Event::Splash`]), from its
+/// events; 0 for none.
+pub fn splash_in(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .map(|e| match *e {
+            Event::Splash { amount } => amount,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The seat that posts the big blind in the next hand, or `None` if fewer
@@ -400,6 +428,9 @@ pub struct HandRecord {
     /// What the house took: the pots' rake and everyone's time.
     #[serde(skip_serializing_if = "is_zero")]
     pub rake: u64,
+    /// The house's chips in the main pot, a splash pot; in `pot`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub splash: u64,
     /// Every seat.
     pub seats: Vec<RecordSeat>,
     /// What happened, in order.
@@ -448,6 +479,7 @@ impl HandRecord {
             showdown: view.showdown,
             pot,
             rake: view.rake,
+            splash: view.splash,
             seats,
             events: view.events.clone(),
         }
@@ -541,6 +573,39 @@ mod test {
                 }),
             })
         );
+    }
+
+    #[test]
+    fn a_splash_is_in_the_main_pot() {
+        let mut events = vec![Event::Splash { amount: 3000 }];
+        events.extend(shove());
+        assert_eq!(splash_in(&events), 3000);
+        // No seat put it in.
+        assert_eq!(contributions(&events, 2).0, vec![50000, 20000]);
+        let seats = [seat(50000, true), seat(20000, true)];
+        assert_eq!(
+            shown_pots(&seats, &events),
+            Some(Pots {
+                pots: vec![pot(43000, &[0, 1])],
+                uncalled: Some(Uncalled {
+                    seat: 0,
+                    amount: 30000
+                }),
+            })
+        );
+        // Before anything is gathered, it's the pot on its own.
+        let events = [
+            Event::Splash { amount: 500 },
+            Event::SmallBlind { seat: 0, amount: 1 },
+            Event::BigBlind { seat: 1, amount: 2 },
+            Event::Raise {
+                seat: 0,
+                to: 100,
+                all_in: true,
+            },
+        ];
+        let seats = [seat(100, true), seat(2, false)];
+        assert_eq!(shown_pots(&seats, &events), None);
     }
 
     #[test]
@@ -699,6 +764,7 @@ mod test {
             bomb_pot: false,
             bomb_button: None,
             rake: 0,
+            splash: 0,
         }
     }
 
