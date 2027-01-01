@@ -137,3 +137,25 @@ fn plays_legal<const H: usize>() {
         assert_eq!(off_tree.get(), 0, "opponent {i}: off the tree");
     }
 }
+
+#[test]
+fn a_fixed_hand_is_valued_from_both_seats() {
+    use ducy_gto::{
+        holdem::{cards::parse, hunl::Hunl},
+        omaha::selfplay::fixed_hand_value,
+    };
+    let (config, cards, bytes) = setup::<6>();
+    let game = Hunl::<_, 6>::with_cards(config.clone(), Some(&*cards));
+    let bp = Blueprint::load(&bytes, &game, &*cards).unwrap();
+    let hole = parse("As Ks Ah Kh Qd Jc").unwrap();
+    let v = fixed_hand_value(&cards, &bp, &game.tree, &config, &hole, 400, 3, None);
+    let again = fixed_hand_value(&cards, &bp, &game.tree, &config, &hole, 400, 3, None);
+    assert_eq!(v, again);
+    assert!((v.both.mean - (v.button.mean + v.big_blind.mean) / 2.0).abs() < 1e-9);
+    // Never more than the 10 BB stacks, and a standard error that shrinks.
+    assert!(v.button.mean.abs() <= 10.0 && v.big_blind.mean.abs() <= 10.0);
+    assert!(v.both.std_error > 0.0 && v.both.std_error < 1.0);
+    // Deeper stacks only raise the stakes of all-ins.
+    let deep = fixed_hand_value(&cards, &bp, &game.tree, &config, &hole, 400, 3, Some(40));
+    assert!(deep.button.mean.abs() <= 20.0);
+}
