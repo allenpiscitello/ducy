@@ -11,10 +11,12 @@
 //!   as hand 0 of its range.
 //! - **The solve** ([`PloRiverSolver`]) is Discounted CFR over the river's
 //!   betting in real chips (Hold'em's [`RiverTree`]), on vectors over each
-//!   range's hands. Sampled hands share cards with each other often (about a
-//!   third of random pairs on a river), so showdowns and folds use a
+//!   range's hands. Sampled hands share cards with each other often (about
+//!   a third of random pairs on a river), so showdowns and folds use a
 //!   precomputed table of which hand wins each pair and which pairs can't
-//!   both be dealt.
+//!   both be dealt. Nothing here was trained, so the river can have its own
+//!   menu ([`PloRiverSolving::menu`]), such as [`small_river_menu`] with
+//!   bets down to a tenth of the pot (#381).
 //! - **Safety** comes from Hold'em's resolving gadget: each opponent hand
 //!   may take what a best response gets against the blueprint's own river
 //!   strategy instead of playing, so solving shouldn't make the bot more
@@ -35,7 +37,7 @@ use crate::{
     holdem::{
         blueprint::Blueprint,
         cards::{Card, mask},
-        hunl::{Betting, BettingTree, HunlAction, HunlConfig},
+        hunl::{Betting, BettingTree, HunlAction, HunlConfig, Size},
         river::{
             Discount, Gadget, RiverTree, Strategy, map_probs, match_blueprint, normalized, passive,
             regret_matching, same_spot,
@@ -53,17 +55,75 @@ pub struct PloRiverSolving {
     pub hands: usize,
     /// Stop early after this long (not on WebAssembly, which has no clock).
     pub time: Option<Duration>,
+    /// The bot's river bet and raise sizes, by bets and raises so far as in
+    /// [`BetMenu::postflop`](crate::holdem::hunl::BetMenu::postflop); `None`
+    /// keeps the blueprint's postflop menu. The opponent keeps the
+    /// blueprint's sizes (see [`configs`](Self::configs)). Sizes are clamped
+    /// to what's legal (a tenth of a small pot is often under the minimum
+    /// bet) and sizes that come out the same are merged.
+    pub menu: Option<Vec<Vec<Size>>>,
 }
 
 impl PloRiverSolving {
-    /// `iterations` per solve, 256 hands per range.
+    /// `iterations` per solve, 256 hands per range, the blueprint's menu.
     pub fn new(iterations: usize) -> Self {
         Self {
             iterations,
             hands: 256,
             time: None,
+            menu: None,
         }
     }
+
+    /// The same, with `menu` as the river's sizes (see
+    /// [`small_river_menu`]).
+    pub fn with_menu(self, menu: Vec<Vec<Size>>) -> Self {
+        Self {
+            menu: Some(menu),
+            ..self
+        }
+    }
+
+    /// Each player's game in the river solve when the bot is player `me`:
+    /// the bot's is `config` with this menu after the flop (if there is
+    /// one); the opponent keeps `config`'s, since any other size they bet is
+    /// added to the tree by a re-solve.
+    pub fn configs(&self, config: &HunlConfig, me: usize) -> [HunlConfig; 2] {
+        let mut mine = config.clone();
+        if let Some(m) = &self.menu {
+            mine.menu.postflop = m.clone();
+        }
+        let mut out = [config.clone(), config.clone()];
+        out[me] = mine;
+        out
+    }
+}
+
+/// A river menu with small sizes (#381): bet a tenth, a quarter, half,
+/// three quarters or the pot; raise half the pot or the pot; then the pot.
+pub fn small_river_menu() -> Vec<Vec<Size>> {
+    use Size::Pot;
+    vec![
+        vec![Pot(0.1), Pot(0.25), Pot(0.5), Pot(0.75), Pot(1.0)],
+        vec![Pot(0.5), Pot(1.0)],
+        vec![Pot(1.0)],
+    ]
+}
+
+/// Reads a menu written as pot fractions, commas between sizes and `/`
+/// between depths: `0.1,0.25,0.5,0.75,1/0.5,1/1` is [`small_river_menu`].
+pub fn parse_menu(text: &str) -> Result<Vec<Vec<Size>>, String> {
+    text.split('/')
+        .map(|depth| {
+            depth
+                .split(',')
+                .map(|s| match s.trim().parse::<f64>() {
+                    Ok(f) if f > 0.0 => Ok(Size::Pot(f)),
+                    _ => Err(format!("not a pot fraction: {s:?}")),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 impl Default for PloRiverSolving {
@@ -288,7 +348,19 @@ impl PloRiverSolver {
         path: &[HunlAction],
         ranges: [RiverRange; 2],
     ) -> Self {
-        let tree = RiverTree::build(root, config, path);
+        Self::for_configs(board, root, [config, config], path, ranges)
+    }
+
+    /// [`new`](Self::new) with each player's sizes from their own config
+    /// (see [`RiverTree::build_for`]).
+    pub fn for_configs(
+        board: &[Card; 5],
+        root: &Betting,
+        configs: [&HunlConfig; 2],
+        path: &[HunlAction],
+        ranges: [RiverRange; 2],
+    ) -> Self {
+        let tree = RiverTree::build_for(root, configs, path);
         let matchups = Matchups::new(board, &ranges[0].hands, &ranges[1].hands);
         let size = |x: &crate::holdem::river::RiverNode| {
             if x.actions.is_empty() {
@@ -442,16 +514,16 @@ impl PloRiverSolver {
     /// Player `p`'s best-response counterfactual values, by hand, against
     /// the other player playing `strategy` from their range.
     pub fn best_response(&self, p: usize, strategy: &Strategy) -> Vec<f32> {
-        br(
-            &self.tree,
-            0,
+        Br {
+            tree: &self.tree,
             p,
-            &self.matchups,
-            p == 0,
-            [self.hands(0), self.hands(1)],
-            &self.ranges[1 - p].weights,
+            m: &self.matchups,
+            p_first: p == 0,
+            sizes: [self.hands(0), self.hands(1)],
             strategy,
-        )
+            allowed: None,
+        }
+        .value(0, &self.ranges[1 - p].weights)
     }
 
     /// The blueprint's river strategy carried over to this subgame for
@@ -476,43 +548,74 @@ impl PloRiverSolver {
     }
 }
 
-/// Best-response values for player `p` (list 0 of `m` when `p_first`)
-/// against the other player's `strategy`, reaching with `opp`.
-#[allow(clippy::too_many_arguments)]
-fn br(
-    tree: &RiverTree,
-    node: usize,
+/// A best response by player `p` (list 0 of `m` when `p_first`) to the
+/// other player's `strategy`, choosing only among `allowed` actions (by
+/// node and action) if given.
+struct Br<'a> {
+    tree: &'a RiverTree,
     p: usize,
-    m: &Matchups,
+    m: &'a Matchups,
     p_first: bool,
     sizes: [usize; 2],
-    opp: &[f32],
-    strategy: &Strategy,
-) -> Vec<f32> {
-    let mut out = vec![0f32; sizes[p]];
-    let x = &tree.nodes[node];
-    if terminal(&x.betting, p, m, p_first, opp, &mut out) {
-        return out;
-    }
-    if x.betting.to_act == p {
-        out.fill(f32::NEG_INFINITY);
-        for &child in &x.children {
-            let v = br(tree, child as usize, p, m, p_first, sizes, opp, strategy);
-            out.iter_mut().zip(&v).for_each(|(o, x)| *o = o.max(*x));
+    strategy: &'a Strategy,
+    allowed: Option<&'a [Vec<bool>]>,
+}
+
+impl Br<'_> {
+    /// `p`'s values at `node` with the other player reaching it with `opp`.
+    fn value(&self, node: usize, opp: &[f32]) -> Vec<f32> {
+        let p = self.p;
+        let mut out = vec![0f32; self.sizes[p]];
+        let x = &self.tree.nodes[node];
+        if terminal(&x.betting, p, self.m, self.p_first, opp, &mut out) {
+            return out;
         }
-    } else {
-        let nq = sizes[1 - p];
-        for (a, &child) in x.children.iter().enumerate() {
-            let s = &strategy[node][a * nq..(a + 1) * nq];
-            let r: Vec<f32> = opp.iter().zip(s).map(|(x, y)| x * y).collect();
-            if r.iter().all(|&x| x == 0.0) {
-                continue;
+        if x.betting.to_act == p {
+            out.fill(f32::NEG_INFINITY);
+            for (a, &child) in x.children.iter().enumerate() {
+                if self.allowed.is_some_and(|ok| !ok[node][a]) {
+                    continue;
+                }
+                let v = self.value(child as usize, opp);
+                out.iter_mut().zip(&v).for_each(|(o, x)| *o = o.max(*x));
             }
-            let v = br(tree, child as usize, p, m, p_first, sizes, &r, strategy);
-            out.iter_mut().zip(&v).for_each(|(o, x)| *o += x);
+        } else {
+            let nq = self.sizes[1 - p];
+            for (a, &child) in x.children.iter().enumerate() {
+                let s = &self.strategy[node][a * nq..(a + 1) * nq];
+                let r: Vec<f32> = opp.iter().zip(s).map(|(x, y)| x * y).collect();
+                if r.iter().all(|&x| x == 0.0) {
+                    continue;
+                }
+                let v = self.value(child as usize, &r);
+                out.iter_mut().zip(&v).for_each(|(o, x)| *o += x);
+            }
         }
+        out
     }
-    out
+}
+
+/// Which actions of each node of `tree` are on `config`'s menu there:
+/// check, call and fold always, a bet or raise if `config` offers the same
+/// amount. To hold a best response to one menu while the strategy it plays
+/// against uses another (see [`best_response_value_within`]).
+pub fn menu_actions(tree: &RiverTree, config: &HunlConfig) -> Vec<Vec<bool>> {
+    tree.nodes
+        .iter()
+        .map(|x| {
+            let menu = if x.actions.is_empty() {
+                Vec::new()
+            } else {
+                x.betting.actions(config)
+            };
+            x.actions
+                .iter()
+                .map(|a| {
+                    !matches!(a, HunlAction::Bet(_) | HunlAction::Raise(_)) || menu.contains(a)
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// The blueprint's river strategy carried over to subgame `tree`, for each
@@ -579,6 +682,22 @@ pub fn best_response_value(
     strategy: &Strategy,
     br_range: &RiverRange,
 ) -> f64 {
+    best_response_value_within(tree, board, br_player, range, strategy, br_range, None)
+}
+
+/// [`best_response_value`] with the best response held to the `allowed`
+/// actions (by node and action, as [`menu_actions`] gives), if given: so
+/// strategies on trees with different menus can be measured against the
+/// same opponent.
+pub fn best_response_value_within(
+    tree: &RiverTree,
+    board: &[Card; 5],
+    br_player: usize,
+    range: &RiverRange,
+    strategy: &Strategy,
+    br_range: &RiverRange,
+    allowed: Option<&[Vec<bool>]>,
+) -> f64 {
     let bot = 1 - br_player;
     // List 0 is player 0's hands.
     let (l0, l1) = if bot == 0 {
@@ -587,17 +706,16 @@ pub fn best_response_value(
         (&br_range.hands, &range.hands)
     };
     let m = Matchups::new(board, l0, l1);
-    let sizes = [l0.len(), l1.len()];
-    let v = br(
+    let v = Br {
         tree,
-        0,
-        br_player,
-        &m,
-        br_player == 0,
-        sizes,
-        &range.weights,
+        p: br_player,
+        m: &m,
+        p_first: br_player == 0,
+        sizes: [l0.len(), l1.len()],
         strategy,
-    );
+        allowed,
+    }
+    .value(0, &range.weights);
     let value: f64 = v
         .iter()
         .zip(&br_range.weights)

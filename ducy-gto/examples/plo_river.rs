@@ -20,6 +20,16 @@
 //! difference, solved minus blueprint, is the change solving makes, in
 //! mbb/hand with a 95% interval across spots. Negative means solving is
 //! harder to exploit.
+//!
+//! `--menus A;B;…` solves every spot once per river menu (#381), each
+//! written as `parse_menu` reads it (`0.1,0.25,0.5,0.75,1/0.5,1/1`), or
+//! `lean` for the blueprint's. The menu is the bot's; the opponent keeps
+//! the blueprint's, as in play, unless the menu starts `both:`. The best
+//! response is measured two ways: in
+//! the menu's own tree (the exploiter may use every size the menu has), and
+//! held to the blueprint's sizes, which is the same opponent for every
+//! menu, so those numbers compare menus directly (an opponent's other
+//! sizes get a re-solve in play).
 
 use std::time::Instant;
 
@@ -32,7 +42,10 @@ use ducy_gto::{
     },
     omaha::{
         abstraction::PloAbstraction,
-        river::{PloRiverSolver, best_response_value, sample_range},
+        river::{
+            PloRiverSolver, PloRiverSolving, best_response_value, best_response_value_within,
+            menu_actions, parse_menu, sample_range,
+        },
     },
 };
 
@@ -74,10 +87,45 @@ fn run<const H: usize>(cards: PloAbstraction) {
     let iterations = num("--iterations", 200);
     let hands = num("--hands", 256);
     let exploiter = num("--exploiter", 1024);
+    let specs: Vec<String> = arg("--menus")
+        .unwrap_or_else(|| "lean".into())
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .collect();
+    // (solving, whether the opponent gets the menu too).
+    let solvings: Vec<(PloRiverSolving, bool)> = specs
+        .iter()
+        .map(|s| {
+            let solving = PloRiverSolving::new(iterations);
+            let (both, s) = match s.strip_prefix("both:") {
+                Some(rest) => (true, rest),
+                None => (false, s.as_str()),
+            };
+            if s == "lean" {
+                (solving, both)
+            } else {
+                (solving.with_menu(parse_menu(s).expect("--menus")), both)
+            }
+        })
+        .collect();
+    let k = solvings.len();
+    let mbb = |chips: f64| chips / config.big_blind as f64 * 1000.0;
+
+    /// Per menu: best response vs the blueprint and vs the solve, in the
+    /// menu's own tree and held to the blueprint's sizes; solve times; tree
+    /// sizes.
+    #[derive(Default)]
+    struct Row {
+        plain: Vec<f64>,
+        solved: Vec<f64>,
+        plain_lean: Vec<f64>,
+        solved_lean: Vec<f64>,
+        times: Vec<f64>,
+        nodes: Vec<f64>,
+    }
+    let mut rows: Vec<Row> = (0..k).map(|_| Row::default()).collect();
 
     let mut rng = Rng::new(17);
-    let (mut diffs, mut plain, mut solved_v) = (Vec::new(), Vec::new(), Vec::new());
-    let mut times = Vec::new();
     let mut found = 0;
     while found < spots {
         // Play the blueprint on its tree to a river decision.
@@ -118,53 +166,77 @@ fn run<const H: usize>(cards: PloAbstraction) {
             } else {
                 [theirs, mine.clone()]
             };
-            let t = Instant::now();
-            let mut solver = PloRiverSolver::new(&board, &root, &config, &[], ranges);
-            let reference =
-                solver.blueprint_strategy(&cards, &board, &blueprint, &game.tree, bp_root);
-            let target = solver.best_response(1 - bot, &reference);
-            solver.set_gadget(1 - bot, target);
-            solver.run(iterations, None);
-            times.push(t.elapsed().as_secs_f64());
-            let tree = &solver.tree;
-            let mbb = |chips: f64| chips / config.big_blind as f64 * 1000.0;
-            let a = mbb(best_response_value(
-                tree,
-                &board,
-                1 - bot,
-                &mine,
-                &reference,
-                &fresh,
-            ));
-            let b = mbb(best_response_value(
-                tree,
-                &board,
-                1 - bot,
-                &mine,
-                &solver.average(),
-                &fresh,
-            ));
-            plain.push(a);
-            solved_v.push(b);
-            diffs.push(b - a);
+            for ((solving, both), row) in solvings.iter().zip(&mut rows) {
+                let mut c = solving.configs(&config, bot);
+                if *both {
+                    c[1 - bot] = c[bot].clone();
+                }
+                let t = Instant::now();
+                let mut solver =
+                    PloRiverSolver::for_configs(&board, &root, [&c[0], &c[1]], &[], ranges.clone());
+                let reference =
+                    solver.blueprint_strategy(&cards, &board, &blueprint, &game.tree, bp_root);
+                let target = solver.best_response(1 - bot, &reference);
+                solver.set_gadget(1 - bot, target);
+                solver.run(solving.iterations, None);
+                row.times.push(t.elapsed().as_secs_f64());
+                let tree = &solver.tree;
+                row.nodes.push(tree.nodes.len() as f64);
+                let average = solver.average();
+                let lean = menu_actions(tree, &config);
+                let value = |strategy, allowed| {
+                    mbb(best_response_value_within(
+                        tree,
+                        &board,
+                        1 - bot,
+                        &mine,
+                        strategy,
+                        &fresh,
+                        allowed,
+                    ))
+                };
+                row.plain.push(mbb(best_response_value(
+                    tree,
+                    &board,
+                    1 - bot,
+                    &mine,
+                    &reference,
+                    &fresh,
+                )));
+                row.solved.push(value(&average, None));
+                row.plain_lean.push(value(&reference, Some(&lean[..])));
+                row.solved_lean.push(value(&average, Some(&lean[..])));
+            }
         }
     }
-    let (d, dci) = mean_ci(&diffs);
-    let (p, pci) = mean_ci(&plain);
-    let (q, qci) = mean_ci(&solved_v);
-    times.sort_by(f64::total_cmp);
-    let mean_t = times.iter().sum::<f64>() / times.len() as f64;
     println!(
-        "{spots} river spots, both players as the bot ({} solves of {iterations} iterations, {hands} hands per range; exploiter {exploiter} hands)",
-        times.len()
+        "{spots} river spots, both players as the bot ({} solves per menu of {iterations} iterations, {hands} hands per range; exploiter {exploiter} hands)",
+        rows[0].times.len()
     );
-    println!("best response vs the blueprint's river: {p:.0} ± {pci:.0} mbb/hand");
-    println!("best response vs the solved river:      {q:.0} ± {qci:.0} mbb/hand");
-    println!("change from solving (paired):           {d:+.0} ± {dci:.0} mbb/hand");
-    println!(
-        "solve time: mean {:.0} ms, median {:.0} ms, slowest {:.0} ms (one core)",
-        mean_t * 1e3,
-        times[times.len() / 2] * 1e3,
-        times[times.len() - 1] * 1e3
-    );
+    let diff = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
+    for (spec, row) in specs.iter().zip(&rows) {
+        let (p, pci) = mean_ci(&row.plain);
+        let (q, qci) = mean_ci(&row.solved);
+        let (d, dci) = mean_ci(&diff(&row.solved, &row.plain));
+        let (ql, qlci) = mean_ci(&row.solved_lean);
+        let (dl, dlci) = mean_ci(&diff(&row.solved_lean, &row.plain_lean));
+        let (vf, vfci) = mean_ci(&diff(&row.solved_lean, &rows[0].solved_lean));
+        let mut times = row.times.clone();
+        times.sort_by(f64::total_cmp);
+        let mean_t = times.iter().sum::<f64>() / times.len() as f64;
+        let nodes = row.nodes.iter().sum::<f64>() / row.nodes.len() as f64;
+        println!("menu {spec} ({nodes:.0} nodes on average)");
+        println!(
+            "  own tree:    blueprint {p:.0} ± {pci:.0}, solved {q:.0} ± {qci:.0}, change {d:+.0} ± {dci:.0} mbb/hand"
+        );
+        println!(
+            "  lean sizes:  solved {ql:.0} ± {qlci:.0}, change from blueprint {dl:+.0} ± {dlci:.0}, vs first menu {vf:+.0} ± {vfci:.0} mbb/hand"
+        );
+        println!(
+            "  solve time:  mean {:.0} ms, median {:.0} ms, slowest {:.0} ms (one core)",
+            mean_t * 1e3,
+            times[times.len() / 2] * 1e3,
+            times[times.len() - 1] * 1e3
+        );
+    }
 }
