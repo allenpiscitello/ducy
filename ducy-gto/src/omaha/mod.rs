@@ -8,8 +8,11 @@
 //!   hole cards.
 //! - [`bot`]: `PloGtoBot`, which plays a trained blueprint.
 //! - [`river`]: real-time river solving (four hole cards).
+//! - [`qualities`]: qualities of a starting hand (nut hits, connectedness,
+//!   junk holdings, pairs, suits) for testing hand rankings.
 
 pub mod abstraction;
 pub mod bot;
+pub mod qualities;
 pub mod river;
 pub mod showdown;
