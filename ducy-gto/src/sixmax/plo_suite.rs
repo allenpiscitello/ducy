@@ -511,7 +511,11 @@ fn one(family: Family, k: usize, rng: &mut Rng, junk: f64, premium: f64) -> Opti
         family,
         seat,
         hand,
-        text: format!("{} | {}", show(&hero), shown),
+        text: if shown.is_empty() {
+            show(&hero)
+        } else {
+            format!("{} on {}", show(&hero), shown)
+        },
     })
 }
 

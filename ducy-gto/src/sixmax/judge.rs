@@ -817,6 +817,11 @@ fn finish(make: &Make, hand: &mut Hand, seeds: &[u64; SEATS]) -> Vec<i64> {
 ///   action (common random numbers across actions), so picking the max of
 ///   noisy estimates doesn't show as a gain; with few rollouts a real gain
 ///   is missed more often than a false one is counted.
+/// - But the estimate is only as good as the sampled ranges: on the
+///   existing PLO6 bots (#370) it estimated +50 to +65 bb/100 while the
+///   probe's played result on the same deals was about 0 (mw-plo6) or
+///   below 0 (plo6). So [`ProbeSummary::played`] is the check on
+///   [`ProbeSummary::gain`], and a gain it doesn't confirm isn't a leak.
 pub fn probe(
     make: &Make,
     table: Table,

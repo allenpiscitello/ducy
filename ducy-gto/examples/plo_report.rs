@@ -381,7 +381,7 @@ fn main() {
         );
         let _ = writeln!(
             out,
-            "| | gain, bb/100 | decisions | probe changed the bot's action |"
+            "| | estimated gain, bb/100 | decisions | probe changed the bot's action |"
         );
         let _ = writeln!(out, "|---|---|---|---|");
         let _ = writeln!(
@@ -408,7 +408,7 @@ fn main() {
         let _ = writeln!(out, "{}.\n", cells.join(", "));
         let _ = writeln!(
             out,
-            "Played: the probe seat's chips minus the bot's on the same deals and seeds, {} bb/100 (nothing estimated, much noisier).\n",
+            "Played: the probe seat's chips minus the bot's on the same deals and seeds, {} bb/100 (nothing estimated, much noisier). The estimated gain rests on the probe's rough model of the opponents' hands; where the played result doesn't bear it out, trust the played result.\n",
             s.played.show()
         );
         summary.push(format!("probe gain {} bb/100", s.gain.show()));
