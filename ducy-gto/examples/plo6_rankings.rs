@@ -635,7 +635,7 @@ fn score(args: &[String]) {
     let boards = NutBoards::new(num(&o, "nut-boards", 20_000) as usize, 11);
     eprintln!("[{:.0}s] nut boards ready", start.elapsed().as_secs_f64());
     let key = format!(
-        "v2 nut {nut_samples}/{} equity {equity_samples} blueprint {}",
+        "v3 nut {nut_samples}/{} equity {equity_samples} blueprint {}",
         boards.len(),
         one(&o, "blueprint").unwrap()
     );

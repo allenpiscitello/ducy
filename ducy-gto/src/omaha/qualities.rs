@@ -7,9 +7,9 @@
 //! with every two-card holding scored once, so a hand's nut hits and
 //! equity cost fifteen table lookups per board.
 
-use super::showdown::{PairTable, RiverBoard, draw};
+use super::showdown::{RiverBoard, draw};
 use crate::{
-    holdem::cards::{Card, NUM_CARDS, bit, card, mask, rank, score, suit},
+    holdem::cards::{Card, NUM_CARDS, NUM_HOLES, bit, card, hole_index, mask, rank, score, suit},
     rng::Rng,
 };
 
@@ -81,21 +81,38 @@ pub const NEAR_SHARE: f64 = 0.03;
 /// holdings a river leaves.
 const TOP: usize = 40;
 
-/// A random river: every two-card holding's score on it, and the best
-/// [`TOP`] of them.
+/// A random river: every two-card holding's place among the distinct
+/// scores on it (compact, so a pool of boards stays in cache), and the best
+/// [`TOP`] holdings' places.
 #[derive(Clone, Debug)]
 struct NutBoard {
     used: u64,
-    pairs: PairTable,
+    /// By [`hole_index`]: the holding's place among `scores`, 0 for a
+    /// holding using a board card.
+    places: Box<[u16]>,
+    /// The distinct scores, worst first, with 0 first.
+    scores: Vec<u32>,
     /// Best first.
-    top: [u32; TOP],
+    top: [u16; TOP],
     holdings: usize,
 }
 
 impl NutBoard {
-    /// How many holdings beat `s`, up to [`TOP`].
-    fn beaten_by(&self, s: u32) -> usize {
-        self.top.partition_point(|&t| t > s)
+    /// How many holdings beat place `p`, up to [`TOP`].
+    fn beaten_by(&self, p: u16) -> usize {
+        self.top.partition_point(|&t| t > p)
+    }
+
+    /// The hand's best place: exactly two of its cards.
+    #[inline]
+    fn place(&self, hole: &[Card]) -> u16 {
+        let mut best = 0;
+        for i in 0..hole.len() {
+            for j in i + 1..hole.len() {
+                best = best.max(self.places[hole_index(hole[i], hole[j])]);
+            }
+        }
+        best
     }
 }
 
@@ -115,23 +132,35 @@ impl NutBoards {
                 let mut used = 0u64;
                 let board: [Card; 5] = std::array::from_fn(|_| draw(&mut used, &mut rng));
                 let river = RiverBoard::new(&board);
-                let mut all = Vec::with_capacity(1081);
+                let mut raw = vec![0u32; NUM_HOLES];
+                let mut holdings = 0;
                 for hi in 1..NUM_CARDS as Card {
                     if used & bit(hi) != 0 {
                         continue;
                     }
                     for lo in 0..hi {
                         if used & bit(lo) == 0 {
-                            all.push(river.pair_score(hi, lo));
+                            raw[hole_index(hi, lo)] = river.pair_score(hi, lo);
+                            holdings += 1;
                         }
                     }
                 }
-                all.sort_unstable_by(|a, b| b.cmp(a));
+                let mut scores = raw.clone();
+                scores.push(0);
+                scores.sort_unstable();
+                scores.dedup();
+                let places: Box<[u16]> = raw
+                    .iter()
+                    .map(|s| scores.binary_search(s).expect("a score") as u16)
+                    .collect();
+                let mut sorted: Vec<u16> = places.to_vec();
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
                 NutBoard {
                     used,
-                    pairs: PairTable::new(&board),
-                    top: std::array::from_fn(|i| all[i]),
-                    holdings: all.len(),
+                    top: std::array::from_fn(|i| sorted[i]),
+                    places,
+                    scores,
+                    holdings,
                 }
             })
             .collect();
@@ -174,11 +203,11 @@ impl NutBoards {
         let mut n = 0usize;
         for b in self.around(hole, samples, start) {
             n += 1;
-            let s = b.pairs.score(hole);
+            let s = b.place(hole);
             let beaten = b.beaten_by(s);
             if beaten <= NUT_HOLDINGS {
                 h.nuts += 1.0;
-                match self.kinds.made(s) {
+                match self.kinds.made(b.scores[s as usize]) {
                     Made::Flush => h.nut_flush += 1.0,
                     Made::Straight => h.nut_straight += 1.0,
                     Made::Set => h.nut_set += 1.0,
@@ -210,7 +239,7 @@ impl NutBoards {
             for c in opp.iter_mut().take(k) {
                 *c = draw(&mut used, rng);
             }
-            let (me, them) = (b.pairs.score(hole), b.pairs.score(&opp[..k]));
+            let (me, them) = (b.place(hole), b.place(&opp[..k]));
             total += match me.cmp(&them) {
                 std::cmp::Ordering::Greater => 1.0,
                 std::cmp::Ordering::Equal => 0.5,
