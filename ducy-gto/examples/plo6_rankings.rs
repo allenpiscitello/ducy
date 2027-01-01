@@ -67,6 +67,8 @@ use rayon::prelude::*;
 
 const H: usize = 6;
 const RECORD: usize = 12;
+/// Per record in the `.lines` file: six `f32`s (see [`lines`]).
+const LINE_RECORD: usize = 24;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -75,6 +77,7 @@ fn main() {
     match cmd.as_str() {
         "play" => play(&rest),
         "score" => score(&rest),
+        "sweep" => sweep(&rest),
         _ => panic!("usage: plo6_rankings play|score [options]"),
     }
 }
@@ -157,6 +160,57 @@ fn expected(
     total
 }
 
+/// The index of the (first) raise among a node's actions.
+fn raise_index(n: &ducy_gto::holdem::hunl::Node) -> usize {
+    n.actions
+        .iter()
+        .position(|a| matches!(a, HunlAction::Raise(_) | HunlAction::Bet(_)))
+        .expect("a raise")
+}
+
+/// Most actions at the first two preflop decisions.
+const LINES: usize = 4;
+
+/// A deal's value to the button (chips), and its value split by the first
+/// preflop decisions, for replaying other preflop choices on the same hands
+/// (both in chips; unused slots NaN):
+/// - the button's value after each of its first actions, Ducybot playing
+///   the rest;
+/// - the big blind's: what it gets when the button doesn't raise, the
+///   chance the button raises, then its value after each of its actions
+///   facing the raise.
+fn lines(
+    tree: &BettingTree,
+    bp: &Blueprint,
+    buckets: &[[u16; 4]; 2],
+    showdown: f64,
+    deep: Option<u64>,
+) -> (f64, [f32; LINES + 2], [f32; LINES + 2]) {
+    let root = &tree.nodes[0];
+    let p = bp.probs(0, buckets[0][0]);
+    let v: Vec<f64> = root
+        .children
+        .iter()
+        .map(|&c| expected(tree, bp, c, buckets, showdown, deep))
+        .collect();
+    let total: f64 = p.iter().zip(&v).map(|(p, v)| p * v).sum();
+    let r = raise_index(root);
+    let open = root.children[r];
+    let on = &tree.nodes[open as usize];
+    let mut button = [f32::NAN; LINES + 2];
+    for (i, x) in v.iter().enumerate() {
+        button[i] = *x as f32;
+    }
+    let mut big = [f32::NAN; LINES + 2];
+    let others: f64 = (0..v.len()).filter(|&i| i != r).map(|i| p[i] * v[i]).sum();
+    big[0] = -others as f32;
+    big[1] = p[r] as f32;
+    for (i, &c) in on.children.iter().enumerate() {
+        big[2 + i] = -expected(tree, bp, c, buckets, showdown, deep) as f32;
+    }
+    (total, button, big)
+}
+
 fn play(args: &[String]) {
     let o = options(args);
     setup_threads(&o);
@@ -186,17 +240,21 @@ fn play(args: &[String]) {
     let chunk = 2000u64;
     let chunks = deals.div_ceil(chunk);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&path).expect("create results"));
+    let mut extra = std::io::BufWriter::new(
+        std::fs::File::create(format!("{path}.lines")).expect("create the lines file"),
+    );
     let mut done = 0u64;
     let mut sum = [0.0f64; 2];
     // Batches of chunks, written in order as they finish.
     let batch = 64u64;
     for first in (0..chunks).step_by(batch as usize) {
-        let results: Vec<Vec<u8>> = (first..(first + batch).min(chunks))
+        let results: Vec<(Vec<u8>, Vec<u8>)> = (first..(first + batch).min(chunks))
             .into_par_iter()
             .map(|c| {
                 let mut rng = Rng::for_iteration(seed, c);
                 let n = chunk.min(deals - c * chunk);
                 let mut out = Vec::with_capacity(n as usize * 4 * RECORD);
+                let mut more = Vec::with_capacity(n as usize * 4 * LINE_RECORD);
                 for _ in 0..n {
                     let mut used = 0u64;
                     let a: [Card; H] = std::array::from_fn(|_| draw(&mut used, &mut rng));
@@ -206,25 +264,38 @@ fn play(args: &[String]) {
                     let river = ducy_gto::omaha::showdown::RiverBoard::new(&board);
                     let sd = river.score(&a).cmp(&river.score(&b)) as i8 as f64;
                     let big = config.big_blind as f64;
-                    let a_button = expected(&tree, &bp, 0, &buckets, sd, deep) / big;
+                    let (a_button, a_btn_lines, b_bb_lines) = lines(&tree, &bp, &buckets, sd, deep);
                     let swapped = [buckets[1], buckets[0]];
-                    let b_button = expected(&tree, &bp, 0, &swapped, -sd, deep) / big;
-                    for (hand, seat, net) in [
-                        (&a, 0u8, a_button),
-                        (&b, 1, -a_button),
-                        (&a, 1, -b_button),
-                        (&b, 0, b_button),
+                    let (b_button, b_btn_lines, a_bb_lines) =
+                        lines(&tree, &bp, &swapped, -sd, deep);
+                    let (a_button, b_button) = (a_button / big, b_button / big);
+                    for (hand, seat, net, l) in [
+                        (&a, 0u8, a_button, a_btn_lines),
+                        (&b, 1, -a_button, b_bb_lines),
+                        (&a, 1, -b_button, a_bb_lines),
+                        (&b, 0, b_button, b_btn_lines),
                     ] {
                         out.extend_from_slice(hand);
                         out.push(seat);
                         out.push(0);
                         out.extend_from_slice(&(net as f32).to_le_bytes());
+                        // To big blinds, except the big blind's chance of facing a raise.
+                        for (k, x) in l.into_iter().enumerate() {
+                            let chance = seat == 1 && k == 1;
+                            let x = if x.is_nan() || chance {
+                                x
+                            } else {
+                                x / big as f32
+                            };
+                            more.extend_from_slice(&x.to_le_bytes());
+                        }
                     }
                 }
-                out
+                (out, more)
             })
             .collect();
-        for r in results {
+        for (r, m) in results {
+            extra.write_all(&m).expect("write lines");
             for rec in r.chunks_exact(RECORD) {
                 let v = f32::from_le_bytes(rec[8..12].try_into().unwrap()) as f64;
                 sum[rec[6] as usize] += v;
@@ -241,6 +312,7 @@ fn play(args: &[String]) {
         );
     }
     file.flush().expect("flush");
+    extra.flush().expect("flush");
     let secs = start.elapsed().as_secs_f64();
     println!(
         "{done} deals ({} hands played) in {secs:.0}s: {:.0} hands played/s; button {:+.3} BB/hand",
@@ -628,11 +700,11 @@ fn score(args: &[String]) {
     let o = options(args);
     setup_threads(&o);
     let (cards, bp, tree, _) = load(&o);
-    let nut_samples = num(&o, "nut-samples", 1000) as usize;
-    let equity_samples = num(&o, "equity-samples", 2000) as usize;
+    let nut_samples = num(&o, "nut-samples", 1500) as usize;
+    let equity_samples = num(&o, "equity-samples", 1500) as usize;
     let preflop = preflop_scores(&cards, &bp, &tree);
     let start = Instant::now();
-    let boards = NutBoards::new(num(&o, "nut-boards", 20_000) as usize, 11);
+    let boards = NutBoards::new(num(&o, "nut-boards", 8000) as usize, 11);
     eprintln!("[{:.0}s] nut boards ready", start.elapsed().as_secs_f64());
     let key = format!(
         "v3 nut {nut_samples}/{} equity {equity_samples} blueprint {}",
@@ -990,4 +1062,356 @@ fn score(args: &[String]) {
     let path = one(&o, "report").unwrap_or("report.md");
     std::fs::write(path, md).expect("write the report");
     println!("wrote {path} in {:.0}s", start.elapsed().as_secs_f64());
+}
+
+/// Each hand's lines (see [`lines`]): from the button and from the big
+/// blind, in the order [`read_results`] gives the hands.
+fn read_lines(path: &str) -> Vec<([f32; 6], [f32; 6])> {
+    let bytes =
+        std::fs::read(format!("{path}.lines")).unwrap_or_else(|e| panic!("{path}.lines: {e}"));
+    let rec = |x: &[u8]| -> [f32; 6] {
+        std::array::from_fn(|i| f32::from_le_bytes(x[4 * i..4 * i + 4].try_into().unwrap()))
+    };
+    bytes
+        .chunks_exact(4 * LINE_RECORD)
+        .flat_map(|deal| {
+            let r: Vec<[f32; 6]> = deal.chunks_exact(LINE_RECORD).map(rec).collect();
+            // A button, B big blind, A big blind, B button.
+            [(r[0], r[2]), (r[3], r[1])]
+        })
+        .collect()
+}
+
+/// A hand's value when a score picks whether it plays and Ducybot picks
+/// how: `play` keeps the blueprint's mix without folding, otherwise it
+/// folds. Then Ducybot plays the rest. `p` are the blueprint's
+/// probabilities at the decision, `v` the values after each action, `fold`
+/// the fold's index.
+fn chosen(play: bool, p: &[f64], v: &[f32], fold: usize) -> f64 {
+    if !play {
+        return v[fold] as f64;
+    }
+    let (mut num, mut den) = (0.0, 0.0);
+    for (i, (&p, &v)) in p.iter().zip(v).enumerate() {
+        if i != fold {
+            num += p * v as f64;
+            den += p;
+        }
+    }
+    if den > 0.0 {
+        num / den
+    } else {
+        // Ducybot always folds it: take the first other action.
+        v[if fold == 0 { 1 } else { 0 }] as f64
+    }
+}
+
+/// The score's cut-off for its top `share` of hands.
+fn cutoff(scores: &[f64], share: f64) -> f64 {
+    let mut s = scores.to_vec();
+    let k = ((1.0 - share) * s.len() as f64) as usize;
+    let k = k.min(s.len() - 1);
+    *s.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+}
+
+/// Gain over Ducybot (BB per hand, the average of both seats) when `score`
+/// picks the hands that play, at these shares, with a 95% interval.
+#[allow(clippy::too_many_arguments)]
+fn replay(
+    score: &[f64],
+    share: (f64, f64),
+    hands: &[Hand],
+    lines: &[([f32; 6], [f32; 6])],
+    root_p: &[Vec<f64>],
+    open_p: &[Vec<f64>],
+    fold: (usize, usize),
+    widths: (usize, usize),
+) -> (f64, f64) {
+    let (cb, cd) = (cutoff(score, share.0), cutoff(score, share.1));
+    mean_ci((0..hands.len()).map(|i| {
+        let (btn, bb) = &lines[i];
+        let b = chosen(score[i] >= cb, &root_p[i], &btn[..widths.0], fold.0);
+        let d = bb[0] as f64
+            + bb[1] as f64 * chosen(score[i] >= cd, &open_p[i], &bb[2..2 + widths.1], fold.1);
+        (b + d) / 2.0 - hands[i].both()
+    }))
+}
+
+fn sweep(args: &[String]) {
+    let o = options(args);
+    setup_threads(&o);
+    let (cards, bp, tree, _) = load(&o);
+    let nut_samples = num(&o, "nut-samples", 1500) as usize;
+    let equity_samples = num(&o, "equity-samples", 1500) as usize;
+    let preflop = preflop_scores(&cards, &bp, &tree);
+    let boards = NutBoards::new(num(&o, "nut-boards", 8000) as usize, 11);
+    let key = format!(
+        "v3 nut {nut_samples}/{} equity {equity_samples} blueprint {}",
+        boards.len(),
+        one(&o, "blueprint").unwrap()
+    );
+    let root = &tree.nodes[0];
+    let open = root.children[raise_index(root)];
+    let on = &tree.nodes[open as usize];
+    let fold_at = |n: &ducy_gto::holdem::hunl::Node| {
+        n.actions
+            .iter()
+            .position(|a| matches!(a, HunlAction::Fold))
+            .expect("a fold")
+    };
+    let fold = (fold_at(root), fold_at(on));
+    let widths = (root.actions.len(), on.actions.len());
+    assert!(widths.0 <= LINES && widths.1 <= LINES);
+
+    struct Data {
+        hands: Vec<Hand>,
+        lines: Vec<([f32; 6], [f32; 6])>,
+        scored: Scored,
+        root_p: Vec<Vec<f64>>,
+        open_p: Vec<Vec<f64>>,
+    }
+    let data = |f: &str| {
+        let hands = read_results(f);
+        let cache = format!("{f}.q");
+        let scored = load_scores(&cache, &key, hands.len()).unwrap_or_else(|| {
+            let s = compute_scores(
+                &hands,
+                &cards,
+                &preflop,
+                &boards,
+                nut_samples,
+                equity_samples,
+            );
+            save_scores(&cache, &s, &key);
+            s
+        });
+        let lines = read_lines(f);
+        assert_eq!(lines.len(), hands.len());
+        let buckets: Vec<u16> = hands
+            .par_iter()
+            .map(|h| cards.preflop_bucket(&h.cards))
+            .collect();
+        let root_p = buckets.iter().map(|&b| bp.probs(0, b)).collect();
+        let open_p = buckets.iter().map(|&b| bp.probs(open, b)).collect();
+        Data {
+            hands,
+            lines,
+            scored,
+            root_p,
+            open_p,
+        }
+    };
+    let main = data(one(&o, "results").expect("--results FILE"));
+    // The lines rebuild each recorded result with Ducybot's own choices.
+    let worst = (0..main.hands.len())
+        .map(|i| {
+            let (btn, bb) = &main.lines[i];
+            let dot =
+                |p: &[f64], v: &[f32]| p.iter().zip(v).map(|(p, &v)| p * v as f64).sum::<f64>();
+            let b = dot(&main.root_p[i], &btn[..widths.0]);
+            let d = bb[0] as f64 + bb[1] as f64 * dot(&main.open_p[i], &bb[2..2 + widths.1]);
+            (b - main.hands[i].button)
+                .abs()
+                .max((d - main.hands[i].big_blind).abs())
+        })
+        .fold(0.0, f64::max);
+    eprintln!("lines check: largest difference from the recorded results {worst:.5} BB");
+    if worst >= 0.01 {
+        for i in 0..4 {
+            eprintln!(
+                "hand {i}: button {:.3} big blind {:.3}; lines {:?} {:?}; root {:?} open {:?}",
+                main.hands[i].button,
+                main.hands[i].big_blind,
+                main.lines[i].0,
+                main.lines[i].1,
+                main.root_p[i],
+                main.open_p[i]
+            );
+        }
+    }
+    assert!(worst < 0.01, "the lines don't match the results");
+    let confirm = one(&o, "confirm").map(data);
+
+    // Ducybot's own shares: how often it doesn't fold first in, and facing
+    // a raise in the big blind.
+    let own = |d: &Data| {
+        let n = d.hands.len() as f64;
+        (
+            d.root_p.iter().map(|p| 1.0 - p[fold.0]).sum::<f64>() / n,
+            d.open_p.iter().map(|p| 1.0 - p[fold.1]).sum::<f64>() / n,
+        )
+    };
+    let own_share = own(&main);
+    let shares = [
+        ("Ducybot's own", own_share),
+        ("70% / 45%", (0.7, 0.45)),
+        ("50% / 30%", (0.5, 0.3)),
+    ];
+
+    // Hand-built variants: weights for nut hits, high cards, the
+    // middle-pair and junk penalties (the default is 3, 1, 0.3, 0.05).
+    let qi = |name: &str| Qualities::NAMES.iter().position(|n| *n == name).unwrap();
+    let (i_nuts, i_high, i_mid, i_junk) = (
+        qi("nuts"),
+        qi("high cards"),
+        qi("middle pairs (99-66)"),
+        qi("junk combos"),
+    );
+    let variant = |d: &Data, w: [f64; 4]| -> Vec<f64> {
+        (0..d.hands.len())
+            .map(|i| {
+                let q = &d.scored.q[i];
+                d.scored.hand_built[i] + (w[0] - 3.0) * q[i_nuts] + (w[1] - 1.0) * q[i_high]
+                    - (w[2] - 0.3) * q[i_mid]
+                    - (w[3] - 0.05) * q[i_junk]
+            })
+            .collect()
+    };
+    let named = |d: &Data| -> Vec<(String, Vec<f64>)> {
+        vec![
+            ("1. ducy percentile".into(), d.scored.playability.clone()),
+            ("2. hand-built".into(), d.scored.hand_built.clone()),
+            (
+                "3. nut hits".into(),
+                d.scored.q.iter().map(|q| q[i_nuts]).collect(),
+            ),
+            ("4. equity vs random".into(), d.scored.equity.clone()),
+            ("5. Ducybot preflop".into(), d.scored.preflop.clone()),
+        ]
+    };
+    let run = |d: &Data, s: &[f64], share: (f64, f64)| {
+        replay(
+            s, share, &d.hands, &d.lines, &d.root_p, &d.open_p, fold, widths,
+        )
+    };
+
+    let mut md = String::new();
+    let _ = writeln!(
+        md,
+        "## Replaying the same hands with other preflop choices\n"
+    );
+    let _ = writeln!(
+        md,
+        "Each ranking picks which hands play at the button's first decision and the big blind's against a raise, at a given share of hands; Ducybot decides how (its own mix without folding) and plays the rest of the hand. Values are exact on the same {} hands (every preflop line's value is recorded), so no importance weights are needed. Gain is BB per hand over Ducybot itself (both seats averaged), ± a 95% interval; the opponent is Ducybot and doesn't adapt. Ducybot's own shares: button plays {:.0}%, big blind continues against a raise {:.0}%.\n",
+        main.hands.len(),
+        100.0 * own_share.0,
+        100.0 * own_share.1
+    );
+    let mut header = "| Ranking |".to_string();
+    for (label, _) in &shares {
+        let _ = write!(header, " {label} |");
+    }
+    let _ = writeln!(md, "{header}\n|---|{}", "---|".repeat(shares.len()));
+    for (name, s) in named(&main) {
+        let mut row = format!("| {name} |");
+        for (_, share) in &shares {
+            let (m, ci) = run(&main, &s, *share);
+            let _ = write!(row, " {m:+.4} ± {ci:.4} |");
+        }
+        let _ = writeln!(md, "{row}");
+    }
+
+    // The weight grid, at Ducybot's own shares.
+    let mut grid = Vec::new();
+    for nut in [1.5, 3.0, 4.5, 6.0] {
+        for high in [0.5, 1.0, 2.0] {
+            for mid in [0.0, 0.3, 0.6] {
+                for junk in [0.0, 0.05, 0.1] {
+                    let w = [nut, high, mid, junk];
+                    let (m, ci) = run(&main, &variant(&main, w), own_share);
+                    grid.push((m, ci, w));
+                }
+            }
+        }
+    }
+    grid.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let _ = writeln!(
+        md,
+        "\n### Hand-built weights swept ({} settings, Ducybot's own shares)\n\nWeights: nut hits, high cards, middle-pair penalty, junk-combo penalty (the hand-built default is 3 / 1 / 0.3 / 0.05).\n",
+        grid.len()
+    );
+    let _ = writeln!(
+        md,
+        "| Nut hits | High cards | Middle pair | Junk | Gain |\n|---|---|---|---|---|"
+    );
+    let show = |md: &mut String, (m, ci, w): &(f64, f64, [f64; 4])| {
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} | {m:+.4} ± {ci:.4} |",
+            w[0], w[1], w[2], w[3]
+        );
+    };
+    for g in grid.iter().take(8) {
+        show(&mut md, g);
+    }
+    let _ = writeln!(md, "| … | | | | |");
+    for g in grid
+        .iter()
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        show(&mut md, g);
+    }
+    // How each weight moves the gain, averaged over the rest of the grid.
+    let _ = writeln!(md, "\nAverage gain over the grid by each weight's value:\n");
+    for (k, label) in [
+        "nut hits",
+        "high cards",
+        "middle-pair penalty",
+        "junk penalty",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut values: Vec<f64> = grid.iter().map(|g| g.2[k]).collect();
+        values.sort_by(|a, b| a.total_cmp(b));
+        values.dedup();
+        let parts: Vec<String> = values
+            .iter()
+            .map(|v| {
+                let xs: Vec<f64> = grid.iter().filter(|g| g.2[k] == *v).map(|g| g.0).collect();
+                format!("{v}: {:+.4}", xs.iter().sum::<f64>() / xs.len() as f64)
+            })
+            .collect();
+        let _ = writeln!(md, "- {label}: {}", parts.join(", "));
+    }
+
+    if let Some(c) = &confirm {
+        let _ = writeln!(
+            md,
+            "\n### Confirmed on fresh deals ({} hands, a different seed)\n\nThe best three settings picked above, the default, and the other rankings, at Ducybot's own shares and tighter.\n",
+            c.hands.len()
+        );
+        let mut header = "| Ranking |".to_string();
+        for (label, _) in &shares {
+            let _ = write!(header, " {label} |");
+        }
+        let _ = writeln!(md, "{header}\n|---|{}", "---|".repeat(shares.len()));
+        let mut rows: Vec<(String, Vec<f64>)> = grid
+            .iter()
+            .take(3)
+            .map(|g| {
+                let w = g.2;
+                (
+                    format!("hand-built {} / {} / {} / {}", w[0], w[1], w[2], w[3]),
+                    variant(c, w),
+                )
+            })
+            .collect();
+        rows.extend(named(c));
+        for (name, s) in rows {
+            let mut row = format!("| {name} |");
+            for (_, share) in &shares {
+                let (m, ci) = run(c, &s, *share);
+                let _ = write!(row, " {m:+.4} ± {ci:.4} |");
+            }
+            let _ = writeln!(md, "{row}");
+        }
+    }
+    let path = one(&o, "report").unwrap_or("sweep.md");
+    std::fs::write(path, md).expect("write the sweep");
+    println!("wrote {path}");
 }
