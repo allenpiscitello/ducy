@@ -41,6 +41,22 @@
 //!
 //! Qualities and ranking scores are cached next to each results file
 //! (`.q`), so scoring again is quick.
+//!
+//! **Replays** (`sweep`): `play` also writes `<results>.lines`, each hand's
+//! exact value after each of the button's first actions and of the big
+//! blind's actions facing a raise (six `f32`s per record). `sweep` lets a
+//! ranking pick which hands play there, at Ducybot's own share of hands or
+//! tighter, with Ducybot's mix deciding how, valued exactly on the same
+//! hands; it sweeps the hand-built score's weights and checks the best on
+//! fresh deals:
+//!
+//!     ... plo6_rankings -- sweep --cards cards.bin --blueprint blueprint.bin \
+//!         --results results/judge-nf2000m-100bb.bin \
+//!         --confirm results/judge-nf2000m-100bb-s2.bin --report sweep.md
+//!
+//! **One hand** (`rollout`): `--hand "As Ks Ah Kh Qd Jc" --deals 20000`
+//! prints its value with a 95% interval
+//! (`ducy_gto::omaha::selfplay::fixed_hand_value`).
 
 use std::{
     collections::HashMap,
@@ -60,6 +76,7 @@ use ducy_gto::{
         abstraction::{PloAbstraction, playability},
         bot::load_blueprint,
         qualities::{NutBoards, Qualities, hand_built_score},
+        selfplay::{expected, fixed_hand_value},
         showdown::draw,
     },
 };
@@ -78,6 +95,7 @@ fn main() {
         "play" => play(&rest),
         "score" => score(&rest),
         "sweep" => sweep(&rest),
+        "rollout" => rollout(&rest),
         _ => panic!("usage: plo6_rankings play|score [options]"),
     }
 }
@@ -125,39 +143,6 @@ fn load(o: &HashMap<String, Vec<String>>) -> (PloAbstraction, Blueprint, Betting
     )
     .expect("a blueprint for these cards at this depth");
     (cards, bp, tree, config)
-}
-
-/// Player 0's (the button's) expected chips at `node`, both players playing
-/// the blueprint's mixed strategy with these buckets. With `deep`, an
-/// all-in on the tree gets `deep` chips each in.
-fn expected(
-    tree: &BettingTree,
-    bp: &Blueprint,
-    node: u32,
-    buckets: &[[u16; 4]; 2],
-    showdown: f64,
-    deep: Option<u64>,
-) -> f64 {
-    let n = &tree.nodes[node as usize];
-    let b = &n.betting;
-    if b.is_over() {
-        return match b.folded {
-            Some(0) => -(b.contributed[0] as f64),
-            Some(_) => b.contributed[1] as f64,
-            None => match deep {
-                Some(stack) if b.stack == [0, 0] => showdown * stack as f64,
-                _ => showdown * b.contributed[0].min(b.contributed[1]) as f64,
-            },
-        };
-    }
-    let probs = bp.probs(node, buckets[b.to_act][b.street]);
-    let mut total = 0.0;
-    for (&child, p) in n.children.iter().zip(probs) {
-        if p > 0.0 {
-            total += p * expected(tree, bp, child, buckets, showdown, deep);
-        }
-    }
-    total
 }
 
 /// The index of the (first) raise among a node's actions.
@@ -1414,4 +1399,38 @@ fn sweep(args: &[String]) {
     let path = one(&o, "report").unwrap_or("sweep.md");
     std::fs::write(path, md).expect("write the sweep");
     println!("wrote {path}");
+}
+
+/// One starting hand's value: `--hand "As Ks Ah Kh Qd Jc" --deals N`.
+fn rollout(args: &[String]) {
+    let o = options(args);
+    let (cards, bp, tree, config) = load(&o);
+    let bb = config.stack / config.big_blind;
+    let stack = num(&o, "stack", bb);
+    let deep = (stack != bb).then_some(stack * config.big_blind);
+    let hole = ducy_gto::holdem::cards::parse(one(&o, "hand").expect("--hand")).expect("cards");
+    assert_eq!(hole.len(), H, "six cards");
+    let deals = num(&o, "deals", 20_000) as usize;
+    let start = Instant::now();
+    let v = fixed_hand_value(
+        &cards,
+        &bp,
+        &tree,
+        &config,
+        &hole,
+        deals,
+        num(&o, "seed", 1),
+        deep,
+    );
+    let show = |e: ducy_gto::omaha::showdown::Estimate| {
+        format!("{:+.3} ± {:.3}", e.mean, 1.96 * e.std_error)
+    };
+    println!(
+        "{} at {stack} BB over {deals} deals: {} BB/hand (button {}, big blind {}) in {:.1}s",
+        hand_name(&hole),
+        show(v.both),
+        show(v.button),
+        show(v.big_blind),
+        start.elapsed().as_secs_f64()
+    );
 }

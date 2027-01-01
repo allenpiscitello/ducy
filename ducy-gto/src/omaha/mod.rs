@@ -10,9 +10,12 @@
 //! - [`river`]: real-time river solving (four hole cards).
 //! - [`qualities`]: qualities of a starting hand (nut hits, connectedness,
 //!   junk holdings, pairs, suits) for testing hand rankings.
+//! - [`selfplay`]: a blueprint playing itself, valued exactly over its
+//!   mixed strategies; a starting hand's value in big blinds.
 
 pub mod abstraction;
 pub mod bot;
 pub mod qualities;
 pub mod river;
+pub mod selfplay;
 pub mod showdown;
