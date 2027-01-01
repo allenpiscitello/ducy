@@ -1027,7 +1027,12 @@ fn score(args: &[String]) {
         let mut row = format!("| {name} | {m:.3} | {sd:.3} |");
         for (_, t) in &coefficient_tables {
             let (_, _, _, w, wci, marg, mci) = &t[qi];
-            let _ = write!(row, " {marg:+.3} ± {mci:.3} | {w:+.3} ± {wci:.3} |");
+            let together = if w.is_nan() {
+                "—".to_string()
+            } else {
+                format!("{w:+.3} ± {wci:.3}")
+            };
+            let _ = write!(row, " {marg:+.3} ± {mci:.3} | {together} |");
         }
         let _ = writeln!(md, "{row}");
     }
