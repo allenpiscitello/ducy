@@ -154,10 +154,35 @@ fn classify(hole: &[Card], board: &[Card; 5], fs: u8) -> (usize, usize) {
     (class, blocker)
 }
 
-/// A random unpaired board with exactly three cards of one suit; the flush
-/// completes on the river when `river_flush`.
-fn board(rng: &mut Rng, river_flush: bool) -> ([Card; 5], u8) {
+/// A random unpaired board with exactly three cards of one suit. Not
+/// `monotone`: the flush completes on the river when `variant`. `monotone`:
+/// the flop is the three suited cards, and when `variant` the turn and river
+/// add a straight possibility the flop didn't have (a 5-rank window with
+/// three board cards), otherwise they don't.
+fn board(rng: &mut Rng, variant: bool, monotone: bool) -> ([Card; 5], u8) {
     loop {
+        if monotone {
+            let mut used = 0u64;
+            let b: Vec<Card> = (0..5).map(|_| draw(&mut used, rng)).collect();
+            let b: [Card; 5] = b.try_into().unwrap();
+            let fs = suit(b[0]);
+            let mut ranks: Vec<u8> = b.iter().map(|&c| rank(c)).collect();
+            ranks.sort_unstable();
+            ranks.dedup();
+            if ranks.len() < 5
+                || suit(b[1]) != fs
+                || suit(b[2]) != fs
+                || suit(b[3]) == fs
+                || suit(b[4]) == fs
+            {
+                continue;
+            }
+            let flop = windows(&b[..3]);
+            if (windows(&b) > flop) == variant {
+                return (b, fs);
+            }
+            continue;
+        }
         let mut used = 0u64;
         let b: Vec<Card> = (0..5).map(|_| draw(&mut used, rng)).collect();
         let b: [Card; 5] = b.try_into().unwrap();
@@ -174,10 +199,24 @@ fn board(rng: &mut Rng, river_flush: bool) -> ([Card; 5], u8) {
         let Some(fs) = (0..4u8).find(|&s| per[s as usize] == 3) else {
             continue;
         };
-        if (suit(b[4]) == fs) == river_flush {
+        if (suit(b[4]) == fs) == variant {
             return (b, fs);
         }
     }
+}
+
+/// How many 5-rank windows hold three or more of `cards`' ranks.
+fn windows(cards: &[Card]) -> usize {
+    let mut has = [false; 14];
+    for &c in cards {
+        has[rank(c) as usize + 1] = true;
+        if rank(c) == 12 {
+            has[0] = true;
+        }
+    }
+    (0..=9)
+        .filter(|&lo| (lo..lo + 5).filter(|&r| has[r]).count() >= 3)
+        .count()
 }
 
 /// How many 5-rank windows (wheel included) hold three or more board ranks,
@@ -350,7 +389,7 @@ fn band(l: String) -> String {
 
 /// A line's steps on the blueprint tree: button pot-raises, big blind
 /// calls, then on flop and turn either check-check (`xx`) or check, button
-/// bets half the pot, call (`hh`).
+/// bets half the pot (`hh`) or the pot (`pp`), call.
 fn line_steps(tree: &ducy_gto::holdem::hunl::BettingTree, line: &str) -> (Vec<(u32, usize)>, u32) {
     let mut node = 0u32;
     let mut steps = Vec::new();
@@ -376,6 +415,14 @@ fn line_steps(tree: &ducy_gto::holdem::hunl::BettingTree, line: &str) -> (Vec<(u
                 take(&|a, _| *a == HunlAction::Check);
                 take(&|a, b| match a {
                     HunlAction::Bet(to) => (b.pot_fraction(*to) - 0.5).abs() < 0.05,
+                    _ => false,
+                });
+                take(&|a, _| *a == HunlAction::Call);
+            }
+            "pp" => {
+                take(&|a, _| *a == HunlAction::Check);
+                take(&|a, b| match a {
+                    HunlAction::Bet(to) => (b.pot_fraction(*to) - 1.0).abs() < 0.05,
                     _ => false,
                 });
                 take(&|a, _| *a == HunlAction::Call);
@@ -413,14 +460,27 @@ fn main() {
     let menu_text = arg("--menu").unwrap_or_else(|| "0.1,0.25,0.33,0.5,0.75,1/0.5,1/1".into());
     let mut solve_config = config.clone();
     solve_config.menu.postflop = parse_menu(&menu_text).expect("--menu");
+    // `--kind monotone`: the flop is three of a suit and the turn and river
+    // are clean (see `board`); otherwise three of a suit by the river.
+    let monotone = arg("--kind").is_some_and(|k| k == "monotone");
     let lines: Vec<String> = arg("--lines")
-        .unwrap_or_else(|| "xx,hh".into())
+        .unwrap_or_else(|| {
+            if monotone {
+                "pp".into()
+            } else {
+                "xx,hh".into()
+            }
+        })
         .split(',')
         .map(String::from)
         .collect();
 
     let mut rng = Rng::new(seed);
-    println!("# River spot: unpaired board, three of a suit, BB checks, button bets\n");
+    if monotone {
+        println!("# River spot: monotone flop, clean turn and river, BB checks, button bets\n");
+    } else {
+        println!("# River spot: unpaired board, three of a suit, BB checks, button bets\n");
+    }
     println!(
         "Model PLO6, {} BB. Solve: {iterations} iterations, {hands} hands per range, menu `{menu_text}` (bets / raises / re-raises, pot fractions) for both players, {boards} boards × {} lines.\n",
         config.stack / config.big_blind,
@@ -446,7 +506,7 @@ fn main() {
         let mut reach = [0f64; 2];
         let n = 2000;
         for i in 0..n {
-            let (bd, _) = board(&mut rng, i % 2 == 0);
+            let (bd, _) = board(&mut rng, i % 2 == 0, monotone);
             let views = [BoardView::new(&bd[..3]), BoardView::new(&bd[..4])];
             for (p, r) in reach.iter_mut().enumerate() {
                 let mut used = mask(&bd);
@@ -472,12 +532,22 @@ fn main() {
         "\nReach: the blueprint's probability of taking the line's actions with a random hand on such boards. Chips: blinds 1/2, so the river pot in big blinds is half the number shown.\n"
     );
 
-    // Jobs: (board, flush suit, line, seed).
+    // Jobs: (board, flush suit, group, seed). A group is a line, and for
+    // monotone flops whether the turn and river added a straight.
     let mut jobs = Vec::new();
+    let mut groups: Vec<String> = Vec::new();
     for i in 0..boards {
-        let (b, fs) = board(&mut rng, i % 2 == 0);
+        let (b, fs) = board(&mut rng, i % 2 == 0, monotone);
         for line in &lines {
-            jobs.push((b, fs, line.clone(), rng.next_u64()));
+            let group = match (monotone, i % 2 == 0) {
+                (false, _) => line.clone(),
+                (true, true) => format!("{line}, straight added"),
+                (true, false) => format!("{line}, no new straight"),
+            };
+            if !groups.contains(&group) {
+                groups.push(group.clone());
+            }
+            jobs.push((b, fs, group, rng.next_u64()));
         }
     }
     let out = Mutex::new(Out {
@@ -514,7 +584,8 @@ fn main() {
             });
         }
     });
-    report(out.into_inner().unwrap(), &lines);
+    groups.sort();
+    report(out.into_inner().unwrap(), &groups);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,7 +599,8 @@ fn solve_one(
     iterations: usize,
     out: &Mutex<Out>,
 ) {
-    let (steps, node) = line_steps(tree, line);
+    // `line` is the group: the betting line, then any label after a comma.
+    let (steps, node) = line_steps(tree, line.split(',').next().unwrap());
     let root = tree.nodes[node as usize].betting.clone();
     let mut rng = Rng::new(job_seed);
     let mut sample = |p: usize| -> RiverRange {
@@ -688,10 +760,12 @@ fn solve_one(
     });
     let row = format!(
         "| {board_text} | {} | {win}{} | {line} | {:.0}% | {bet_freq} | {expl:.2}% | {secs:.0}s |",
-        if suit(bd[4]) == fs {
+        if suit(bd[0]) == fs && suit(bd[1]) == fs && suit(bd[2]) == fs {
+            "flop"
+        } else if suit(bd[4]) == fs {
             "river"
         } else {
-            "earlier"
+            "turn"
         },
         if four { " (4 in a window)" } else { "" },
         bb_check_freq * 100.0,

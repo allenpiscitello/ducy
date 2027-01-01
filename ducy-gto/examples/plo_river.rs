@@ -9,7 +9,9 @@
 //! Options: `--bb N` (the blueprint's depth, default 100), `--spots N`
 //! (river spots, default 300), `--iterations N` and `--hands N` (the solve's
 //! settings, default 200 and 256), `--exploiter N` (hands in the
-//! exploiter's range, default 1024).
+//! exploiter's range, default 1024; 0 for the solve's own sample of the
+//! opponent's range).
+//! `--no-gadget` solves without the safety gadget.
 //!
 //! River spots come from the blueprint playing itself on its tree until
 //! the river. At each one, for each player as the bot, the bot's range is
@@ -87,6 +89,8 @@ fn run<const H: usize>(cards: PloAbstraction) {
     let iterations = num("--iterations", 200);
     let hands = num("--hands", 256);
     let exploiter = num("--exploiter", 1024);
+    // `--no-gadget`: solve the sampled ranges' own equilibrium instead.
+    let gadget = !std::env::args().any(|a| a == "--no-gadget");
     let specs: Vec<String> = arg("--menus")
         .unwrap_or_else(|| "lean".into())
         .split(';')
@@ -160,7 +164,14 @@ fn run<const H: usize>(cards: PloAbstraction) {
             };
             let mine = sample(bot, 0, Some(&hole[..]), hands);
             let theirs = sample(1 - bot, mask(&hole), None, hands);
-            let fresh = sample(1 - bot, 0, None, exploiter);
+            let fresh = sample(1 - bot, 0, None, exploiter.max(1));
+            // `--exploiter 0`: the exploiter holds the solve's own sample
+            // (in-sample, to tell sampling error from the solve's).
+            let fresh = if exploiter == 0 {
+                theirs.clone()
+            } else {
+                fresh
+            };
             let ranges = if bot == 0 {
                 [mine.clone(), theirs]
             } else {
@@ -177,7 +188,9 @@ fn run<const H: usize>(cards: PloAbstraction) {
                 let reference =
                     solver.blueprint_strategy(&cards, &board, &blueprint, &game.tree, bp_root);
                 let target = solver.best_response(1 - bot, &reference);
-                solver.set_gadget(1 - bot, target);
+                if gadget {
+                    solver.set_gadget(1 - bot, target);
+                }
                 solver.run(solving.iterations, None);
                 row.times.push(t.elapsed().as_secs_f64());
                 let tree = &solver.tree;
