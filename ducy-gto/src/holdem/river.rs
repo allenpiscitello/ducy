@@ -181,8 +181,16 @@ impl RiverTree {
     /// the menu lacks it. Nodes where the hand ends or the street does have
     /// no actions.
     pub fn build(root: &Betting, config: &HunlConfig, path: &[HunlAction]) -> Self {
+        Self::build_for(root, [config, config], path)
+    }
+
+    /// [`build`](Self::build) with each player's sizes from their own
+    /// config (`configs[0]` the button's): a bot can have sizes of its own
+    /// while the opponent keeps a smaller menu, their other sizes added by
+    /// `path` when they bet them.
+    pub fn build_for(root: &Betting, configs: [&HunlConfig; 2], path: &[HunlAction]) -> Self {
         fn add(
-            c: &HunlConfig,
+            c: [&HunlConfig; 2],
             b: Betting,
             street: usize,
             path: Option<&[HunlAction]>,
@@ -192,7 +200,7 @@ impl RiverTree {
             let mut actions = if b.is_over() || b.street != street {
                 Vec::new()
             } else {
-                b.actions(c)
+                b.actions(c[b.to_act])
             };
             let forced = path.and_then(|p| p.first().copied());
             if let Some(f) = forced
@@ -222,7 +230,7 @@ impl RiverTree {
             id
         }
         let mut nodes = Vec::new();
-        add(config, root.clone(), root.street, Some(path), &mut nodes);
+        add(configs, root.clone(), root.street, Some(path), &mut nodes);
         Self { nodes }
     }
 

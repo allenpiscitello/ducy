@@ -47,6 +47,14 @@
 //! is the same as `--game plo`). `--rival-cards FILE --rival-blueprint
 //! FILE` adds a `rival` opponent: another PLO blueprint on its own
 //! abstraction, such as the published one, to play head to head (#204).
+//! `--river-menu SIZES` gives the measured bot's river solve its own bet
+//! sizes (#381), written as `omaha::river::parse_menu` reads them
+//! (`0.1,0.25,0.5,0.75,1/0.5,1/1`), and adds a `river-solve` opponent that
+//! solves the river with the blueprint's sizes: `--only river-solve
+//! --river-solve 100 --river-menu …` is the menu against the current one.
+//! `--river-hands N` sets hands per sampled range (default 256).
+//! `--deal-seed N` deals other cards (default 0), to run copies in
+//! parallel.
 
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
@@ -70,7 +78,7 @@ use ducy_gto::{
     omaha::{
         abstraction::PloAbstraction,
         bot::{PloGtoBot, load_blueprint},
-        river::PloRiverSolving,
+        river::{PloRiverSolving, parse_menu},
     },
 };
 use ducy_play::{Bot, TableRules, Variant};
@@ -93,6 +101,9 @@ fn main() {
     let mut depths: Vec<(u64, String)> = Vec::new();
     let mut rival_cards: Option<String> = None;
     let mut rival_blueprint: Option<String> = None;
+    let mut river_menu: Option<String> = None;
+    let mut river_hands = 256usize;
+    let mut deal_seed = 0u64;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut v = || it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -115,6 +126,9 @@ fn main() {
             }
             "--rival-cards" => rival_cards = Some(v()),
             "--rival-blueprint" => rival_blueprint = Some(v()),
+            "--river-menu" => river_menu = Some(v()),
+            "--river-hands" => river_hands = v().parse().expect("--river-hands"),
+            "--deal-seed" => deal_seed = v().parse().expect("--deal-seed"),
             f => panic!("unknown option {f}"),
         }
     }
@@ -128,6 +142,9 @@ fn main() {
             only.as_deref(),
             river,
             rival_cards.as_deref().zip(rival_blueprint.as_deref()),
+            river_menu.as_deref(),
+            river_hands,
+            deal_seed,
         );
         return;
     }
@@ -340,6 +357,9 @@ fn plo_match(
     only: Option<&[String]>,
     river: usize,
     rival: Option<(&str, &str)>,
+    river_menu: Option<&str>,
+    river_hands: usize,
+    deal_seed: u64,
 ) {
     let config = HunlConfig::pot_limit_omaha_lean(bb);
     let (cards, blueprint, tree) = load_plo(&config, cards_path, blueprint_path, seed);
@@ -354,6 +374,16 @@ fn plo_match(
         )
     };
     // Another blueprint, on its own abstraction, to play head to head.
+    let plain_solving = PloRiverSolving {
+        hands: river_hands,
+        ..PloRiverSolving::new(river)
+    };
+    let solving = match river_menu {
+        Some(m) => plain_solving
+            .clone()
+            .with_menu(parse_menu(m).expect("--river-menu")),
+        None => plain_solving.clone(),
+    };
     let rival = rival.map(|(c, b)| {
         let r = load_plo(&config, c, b, seed);
         assert_eq!(r.0.config.hole_cards, k, "the rival plays the same game");
@@ -373,6 +403,13 @@ fn plo_match(
                     s,
                 )) as Box<dyn Bot>
             }),
+        ));
+    }
+    if river_menu.is_some() && river > 0 {
+        let (plain, gto) = (&plain_solving, &gto);
+        opponents.push((
+            "river-solve".into(),
+            Box::new(move |s| Box::new(gto(s).with_river_solving(plain.clone())) as Box<dyn Bot>),
         ));
     }
     opponents.extend::<Vec<(String, Make)>>(vec![
@@ -414,14 +451,18 @@ fn plo_match(
         let mut hands = 0;
         let off_tree = Rc::new(Cell::new(0));
         let me = Watched(
-            gto(1000).with_river_solving(PloRiverSolving::new(river)),
+            gto(1000).with_river_solving(solving.clone()),
             off_tree.clone(),
         );
         let mut bots: Vec<Box<dyn Bot>> = vec![Box::new(me), make(2000)];
         for b in 0..BLOCKS {
-            let m = MatchConfig::new(rules, per_block, 7919 * b as u64 + 1)
-                .with_starting_stack(config.stack)
-                .duplicate();
+            let m = MatchConfig::new(
+                rules,
+                per_block,
+                7919 * b as u64 + 1 + 1_000_003 * deal_seed,
+            )
+            .with_starting_stack(config.stack)
+            .duplicate();
             let r = run_match(&m, &mut bots).expect("match");
             assert_eq!(r.fallbacks[0], 0, "PloGtoBot made an illegal action");
             rates.push(r.bb_per_100(0));

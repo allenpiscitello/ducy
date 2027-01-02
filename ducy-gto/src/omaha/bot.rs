@@ -20,6 +20,8 @@
 //! With [`PloGtoBot::with_river_solving`], river decisions come from a
 //! real-time solve over sampled ranges instead ([`river`](super::river)),
 //! solved again when the opponent bets a size the solution doesn't have.
+//! The solve can offer its own sizes ([`PloRiverSolving::menu`]), such as
+//! bets down to a tenth of the pot, which the blueprint never trained.
 //!
 //! It plays as many hole cards as its abstraction was built for: four for
 //! PLO, six for PLO6 (#200), and solves the river with the same number of
@@ -223,9 +225,15 @@ impl PloGtoBot {
         } else {
             [theirs, mine]
         };
-        let mut config = self.config.clone();
-        config.big_blind = obs.rules.big_blind;
-        let mut solver = PloRiverSolver::new(&board, root, &config, path, ranges);
+        // The river's own menu, if it has one, in real chips: sizes under
+        // the minimum bet or raise are raised to it, and sizes that come
+        // out the same are merged.
+        let configs = settings.configs(&self.config, me).map(|mut c| {
+            c.big_blind = obs.rules.big_blind;
+            c
+        });
+        let mut solver =
+            PloRiverSolver::for_configs(&board, root, [&configs[0], &configs[1]], path, ranges);
         let reference =
             solver.blueprint_strategy(&self.cards, &board, &self.blueprint, &self.tree, bp_root);
         let target = solver.best_response(1 - me, &reference);

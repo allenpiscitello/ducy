@@ -10,12 +10,16 @@ use ducy_gto::{
     holdem::{
         blueprint::Blueprint,
         cards::{Card, mask},
-        hunl::{HuPlo, Hunl, HunlConfig},
+        hunl::{Betting, HuPlo, Hunl, HunlAction, HunlConfig, Size},
+        river::RiverTree,
     },
     omaha::{
         abstraction::{PloAbstraction, PloAbstractionConfig},
         bot::PloGtoBot,
-        river::{PloRiverSolver, PloRiverSolving, RiverRange, best_response_value, sample_range},
+        river::{
+            PloRiverSolver, PloRiverSolving, RiverRange, best_response_value, parse_menu,
+            sample_range, small_river_menu,
+        },
     },
 };
 use ducy_play::{Bot, TableRules, Variant};
@@ -142,28 +146,101 @@ fn river_solves_converge_and_beat_the_blueprint_river() {
 
 #[test]
 fn the_bot_solves_rivers_and_plays_legally() {
-    solves_rivers_and_plays_legally::<4>();
+    solves_rivers_and_plays_legally::<4>(None);
 }
 
 #[test]
 fn the_plo6_bot_solves_rivers_and_plays_legally() {
-    solves_rivers_and_plays_legally::<6>();
+    solves_rivers_and_plays_legally::<6>(None);
 }
 
-fn solves_rivers_and_plays_legally<const H: usize>() {
+#[test]
+fn the_bot_bets_small_on_the_river_legally() {
+    let smallest = solves_rivers_and_plays_legally::<4>(Some(small_river_menu()));
+    assert!(
+        smallest < 0.4,
+        "smallest river bet {smallest:.2} of the pot"
+    );
+}
+
+/// The river menu's sizes are in the bot's tree in real chips, clamped up
+/// to the minimum bet and merged where they collide; the opponent keeps the
+/// blueprint's sizes.
+#[test]
+fn river_menu_sizes_are_clamped_and_merged() {
+    use HunlAction::*;
+    let lean = HunlConfig::pot_limit_omaha_lean(100);
+    let solving = PloRiverSolving::new(10).with_menu(small_river_menu());
+    // The bot is the button (player 0); the big blind acts first.
+    let configs = solving.configs(&lean, 0);
+    let bet_sizes = |pot_each: u64| {
+        let root = Betting::street_start(3, [150, 150], [pot_each, pot_each], 2);
+        let tree = RiverTree::build_for(&root, [&configs[0], &configs[1]], &[]);
+        let theirs = tree.nodes[0].actions.clone();
+        let mine = tree.nodes[tree.follow(&[Check]).unwrap() as usize]
+            .actions
+            .clone();
+        (theirs, mine)
+    };
+    // A 12-chip pot: a tenth (1.2) is under the 2-chip minimum bet.
+    let (theirs, mine) = bet_sizes(6);
+    assert_eq!(theirs, vec![Check, Bet(6), Bet(12)]);
+    assert_eq!(mine, vec![Check, Bet(2), Bet(3), Bet(6), Bet(9), Bet(12)]);
+    // A 4-chip pot: a tenth, a quarter and a half are all the minimum.
+    let (_, mine) = bet_sizes(2);
+    assert_eq!(mine, vec![Check, Bet(2), Bet(3), Bet(4)]);
+    // Facing a pot bet, the raises are half the pot and the pot after
+    // calling (pot 36 + 12 to call = 48).
+    let root = Betting::street_start(3, [150, 150], [6, 6], 2);
+    let tree = RiverTree::build_for(&root, [&configs[0], &configs[1]], &[]);
+    let node = tree.follow(&[Bet(12)]).unwrap() as usize;
+    assert_eq!(
+        tree.nodes[node].actions,
+        vec![Fold, Call, Raise(30), Raise(48)]
+    );
+}
+
+/// Without a menu the solve is the one it always was, and Hold'em's tree
+/// builder gives the same tree both ways.
+#[test]
+fn no_menu_keeps_the_blueprint_sizes() {
+    use HunlAction::*;
+    let lean = HunlConfig::pot_limit_omaha_lean(100);
+    let solving = PloRiverSolving::new(10);
+    assert_eq!(solving.menu, None);
+    assert_eq!(solving.configs(&lean, 1), [lean.clone(), lean.clone()]);
+    let holdem = HunlConfig::default();
+    let root = Betting::street_start(3, [180, 180], [20, 20], 2);
+    let path = [Bet(7), Raise(50)];
+    assert_eq!(
+        RiverTree::build(&root, &holdem, &path),
+        RiverTree::build_for(&root, [&holdem, &holdem], &path)
+    );
+    assert_eq!(
+        parse_menu("0.1,0.25,0.5,0.75,1/0.5,1/1").unwrap(),
+        small_river_menu()
+    );
+    assert!(parse_menu("0.5,x").is_err());
+}
+
+/// Plays matches with river solving (with `menu` if given) and returns the
+/// smallest river bet it made, as a fraction of the pot.
+fn solves_rivers_and_plays_legally<const H: usize>(menu: Option<Vec<Vec<Size>>>) -> f64 {
     let (config, cards, blueprint) = setup_for::<H>();
     let game = Hunl::<_, H>::with_cards(config.clone(), Some(&*cards));
     let tree = Arc::new(game.tree);
     let blueprint = Arc::new(blueprint);
     let mut solving = PloRiverSolving::new(30);
     solving.hands = 32;
+    solving.menu = menu;
     let me = PloGtoBot::from_parts(config, cards, blueprint, tree, 3).with_river_solving(solving);
     let solves = Rc::new(Cell::new(0));
+    let smallest = Rc::new(Cell::new(f64::INFINITY));
     let rules = TableRules::pot_limit_omaha(1, 2).with_variant(Variant::Omaha {
         hole_cards: H as u32,
     });
     let mut bots: Vec<Box<dyn Bot>> = vec![
-        Box::new(Watched(me, solves.clone())),
+        Box::new(Watched(me, solves.clone(), smallest.clone())),
         Box::new(CallingStation),
     ];
     let r = run_match(
@@ -184,15 +261,23 @@ fn solves_rivers_and_plays_legally<const H: usize>() {
     .unwrap();
     assert_eq!(r.fallbacks[0], 0);
     assert!(solves.get() > 5, "{} river solves", solves.get());
+    smallest.get()
 }
 
-/// The bot, sharing its river-solve count.
-struct Watched(PloGtoBot, Rc<Cell<u32>>);
+/// The bot, sharing its river-solve count and its smallest river bet as a
+/// fraction of the pot.
+struct Watched(PloGtoBot, Rc<Cell<u32>>, Rc<Cell<f64>>);
 
 impl Bot for Watched {
     fn act(&mut self, obs: &ducy_play::Observation) -> Option<ducy_play::Action> {
         let a = self.0.act(obs);
         self.1.set(self.0.river_solves);
+        if obs.street == ducy_play::Street::River
+            && let Some(ducy_play::Action::Bet(to)) = a
+        {
+            let f = to as f64 / obs.pot.max(1) as f64;
+            self.2.set(self.2.get().min(f));
+        }
         a
     }
 
